@@ -57,3 +57,12 @@ caiman's ABL accepted at Gate 0. Boot it RAM-only: `fastboot boot a_fmt_avbnone.
   No reset, no adb/fastboot and no USB device for 70+ s. The screen hasn't been checked yet.
 - 2026-11-13 run 3 result (reported by the user): **XNU kernel log text on screen**. XNU runs on
   caiman. Where it stops hasn't been transcribed yet (komodo stops at UFS / root device).
+- 2026-11-13 run 3 screen (user photo): the fb console wrapped, so the newest lines are at the top.
+  Early lines: `Initializing serial KDP`, `TEGU PRNG: HMAC-SHA256 registered`, `TEGU pthread:
+  libpthread-514.100.2 registered`, `TEGU AMFI: built-in init for vnguard`, `TEGU: trust caches
+  unavailable`, `starting device-tree platform expert`, `platform expert registered`.
+  Latest lines: `ifnet_attach: All kernel threads created for interface lo0/gif0/stf0 ...`, then
+  `Waiting on <dict><key>IOProviderClass</key><string>IOMedia</string><key>Content</key>
+  <string>Apple_HFS</string></dict>` and `Failed to write boot-picker-bringup-reason to NVRAM.`
+  **Kernel reaches BSD init and waits for the root device** (no Apple_HFS IOMedia), as expected:
+  no UFS driver is attached and no iOS root exists yet.
