@@ -97,3 +97,9 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
 - 2026-11-13 run 11 result (user photo): **NOP OUT RC 0 with DWORD units** (UNITS: DWORD (STANDARD)). TEST UNIT READY rc 4, READ CAPACITY rc 4 (SCSI status != GOOD), GPT RC 3. => DWORD units confirmed. SCSI not ready: suspect fDeviceInit not done after the cold reset.
 - 2026-11-13 run 12: + fDeviceInit handshake, sense report (out-gpt4, sha256 2a72795d...). Result on screen not read yet.
 - 2026-11-13 run 12 result (user photo): SET fDeviceInit rc 5 (refused by the guard: a bug wrote the length over the query opcode/IDN). TUR status 0x02, **sense 02/04/02 = NOT READY, initializing command required**, which confirms fDeviceInit is the missing step. Fix committed but not run (the user paused testing here).
+- 2026-11-13 run 13: XNU + shim UFS bring-up + patch 0094 (CI run 43546362373, sha256 009a492f...), rd=ufsroot0 read-only, panicreset=0. Result on screen not read yet.
+- 2026-11-13 run 13 result (user photo): **the kernel reads UFS.** It loops on `BSD root: ufsroot0, major 1, minor 0` ->
+  `hfs_ValidateHFSPlusVolumeHeader: unknown Volume Signature : 5951` -> `hfs_mountfs returned error=22` ->
+  `cannot mount root, errno = 19` -> `mount(N) failed`. tegu_ufs took the host over in ABL's DMA area, found
+  userdata in the GPT, and read the block at userdata+1024 (Android's metadata-encrypted data: same bytes on every
+  try). Expected failure: userdata is not the iOS HFS+ root yet.
