@@ -124,3 +124,7 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
 - 2026-11-13: boot_a/boot_b reflashed (sha256 d6dbdde9...): same CI kernel (sha256 139ce076...), boot-args plus
   tegusample=launchd,launchd_cache_lo,backboardd,SpringBoard to see where startup stalls after launchd_cache_loader.
   The shim is the local aarch64-elf build. From now on the user wants flashed boot images, not RAM boots.
+- 2026-11-13 run (sampler build, flashed): **SMP SpringBoard shows**: SpringBoard runs. Left on overnight: still only
+  kernel text, no iOS screen visible (the console draws over any GUI in that build).
+- 2026-11-14: boot_a/boot_b reflashed (sha256 93e73894...): same kernel + tegufb_noconsole=1, so the console stops
+  drawing at the first GUI swap and an iOS frame would show cleanly.
