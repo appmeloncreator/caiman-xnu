@@ -156,3 +156,6 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
   enforce_xpc_cache_code_signing off, 32 staged apps -> /Applications, device name), 46/46 OKAY, 356 s.
   boot_a/boot_b = local pack (sha256 b071af83...): CI kernel run 43603082354 + ADT with the real D22AP /product
   node (iPhone X identity, from the IPSW DeviceTree.d22ap.im4p; not in git) + shim UFSINIT.
+- 2026-11-14: **🎉 MILESTONE: iOS BOOTS PAST THE APPLE LOGO ON THE PIXEL 9 PRO** (user report), with the SpringBoard
+  fix batch: real D22AP /product (iPhone X identity) + PixOS tweaks (vibrancy off, PNG wallpapers, ExtensionKit
+  flag, stock apps). Boots standalone from boot_a/boot_b + userdata.
