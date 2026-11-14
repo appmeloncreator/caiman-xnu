@@ -138,13 +138,18 @@ static uint32_t submit(enum upiu type, uint8_t lun, const uint8_t *cdb, unsigned
 	u->cmd[1] = dir == DIR_READ ? 0x40 : 0x00;
 	u->cmd[2] = lun;
 	u->cmd[3] = slot;
+	/* bytes 12-15: expected transfer length (COMMAND) or query opcode/IDN/index/
+	 * selector (QUERY). Run 12 wrote the query fields first and then overwrote them
+	 * with the length (0), so the guard refused the malformed query (rc 5). */
 	if (type == UPIU_QUERY) {
 		u->cmd[5] = cdb[0] == 0x06 ? 0x81 : 0x01;	/* standard write / read request */
 		u->cmd[12] = cdb[0];				/* opcode */
 		u->cmd[13] = 0x01;				/* IDN fDeviceInit (fixed) */
-		cdb_len = 0;					/* no CDB copy below */
+		u->cmd[14] = 0; u->cmd[15] = 0;			/* index, selector */
+		cdb_len = 0;					/* no CDB */
+	} else {
+		u->cmd[12] = len >> 24; u->cmd[13] = len >> 16; u->cmd[14] = len >> 8; u->cmd[15] = len;
 	}
-	u->cmd[12] = len >> 24; u->cmd[13] = len >> 16; u->cmd[14] = len >> 8; u->cmd[15] = len;
 	for (unsigned i = 0; i < cdb_len; i++)
 		u->cmd[16 + i] = cdb[i];
 	unsigned nprd = (len + BLOCK - 1) / BLOCK;
