@@ -93,3 +93,5 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
 - 2026-11-13 run 9 result (user photo): cold init RC 0, POSTLINK DME FAILS 0, UTRL base accepted. **NOP OUT timed out on all 10 tries** (doorbell never clears), GPT RC 2.
 - 2026-11-13 run 10: GPT read with DMA buffers in ABL's area (out-gpt2, sha256 7b925faa...). Result on screen not read yet.
 - 2026-11-13 run 10 result (user photo): ABL UTRLBA = 0xF8CA8000 (inside abl@f8800000), DMA base set there. **NOP now completes** (no timeouts) but every try reports UFS RESP TYPE (not NOP IN), GPT RC 2. => **UFS DMA is fenced to ABL's area** (run 9 timed out with .bss buffers). Wrong response: suspect PRDT/response field granularity (byte vs DWORD).
+- 2026-11-13 run 11: DWORD units + byte fallback (out-gpt3, sha256 33feb058...). Result on screen not read yet.
+- 2026-11-13 run 11 result (user photo): **NOP OUT RC 0 with DWORD units** (UNITS: DWORD (STANDARD)). TEST UNIT READY rc 4, READ CAPACITY rc 4 (SCSI status != GOOD), GPT RC 3. => DWORD units confirmed. SCSI not ready: suspect fDeviceInit not done after the cold reset.

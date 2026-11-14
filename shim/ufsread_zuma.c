@@ -110,9 +110,15 @@ static uint8_t *ents;			/* base + 0x4000, 16 KiB */
  * zumapro_ufs_drvs has no PRDT_BYTE_GRAN quirk: standard DWORD units. Try DWORD
  * first, bytes as fallback. */
 static int g_dword = 1;
+static uint8_t g_qflag;
+static uint32_t g_sense, g_status;
 
 enum dir { DIR_NONE = 0, DIR_READ = 1 };	/* no write direction exists */
-enum upiu { UPIU_NOP_OUT = 0x00, UPIU_COMMAND = 0x01 };	/* no QUERY */
+enum upiu { UPIU_NOP_OUT = 0x00, UPIU_COMMAND = 0x01, UPIU_QUERY = 0x16 };
+/* The ONLY query allowed is the flag fDeviceInit (IDN 0x01): SET FLAG (0x06) and
+ * READ FLAG (0x05). It is the device-init handshake every boot does (Linux
+ * ufshcd_complete_dev_init) and touches no stored data. Run 11: after the cold
+ * reset, NOP OUT works but every SCSI command returns a non-GOOD status. */
 
 static void zero(void *p, unsigned n) { volatile uint8_t *b = p; while (n--) *b++ = 0; }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
@@ -122,7 +128,7 @@ static uint64_t le64(const uint8_t *p) { uint64_t v = 0; for (int i = 7; i >= 0;
 static uint32_t submit(enum upiu type, uint8_t lun, const uint8_t *cdb, unsigned cdb_len,
 		       enum dir dir, void *buf, uint32_t len)
 {
-	unsigned slot = type == UPIU_COMMAND ? 1 : 0;
+	unsigned slot = type == UPIU_COMMAND ? 1 : 0;	/* NOP and QUERY: dev-mgmt slot 0 */
 	uint32_t bit = 1u << slot;
 	struct utrd *t = &utrl[slot];
 	struct ucd *u = ucdp;
@@ -132,6 +138,12 @@ static uint32_t submit(enum upiu type, uint8_t lun, const uint8_t *cdb, unsigned
 	u->cmd[1] = dir == DIR_READ ? 0x40 : 0x00;
 	u->cmd[2] = lun;
 	u->cmd[3] = slot;
+	if (type == UPIU_QUERY) {
+		u->cmd[5] = cdb[0] == 0x06 ? 0x81 : 0x01;	/* standard write / read request */
+		u->cmd[12] = cdb[0];				/* opcode */
+		u->cmd[13] = 0x01;				/* IDN fDeviceInit (fixed) */
+		cdb_len = 0;					/* no CDB copy below */
+	}
 	u->cmd[12] = len >> 24; u->cmd[13] = len >> 16; u->cmd[14] = len >> 8; u->cmd[15] = len;
 	for (unsigned i = 0; i < cdb_len; i++)
 		u->cmd[16 + i] = cdb[i];
@@ -156,8 +168,10 @@ static uint32_t submit(enum upiu type, uint8_t lun, const uint8_t *cdb, unsigned
 	{
 		uint8_t op = u->cmd[16], fl = u->cmd[1], ty = u->cmd[0];
 		int op_ok = op == 0x00 || op == 0x25 || op == 0x28;
+		int q_ok = ty == UPIU_QUERY && (u->cmd[12] == 0x05 || u->cmd[12] == 0x06) &&
+			   u->cmd[13] == 0x01 && u->cmd[14] == 0 && u->cmd[15] == 0;
 		if ((fl & 0x20) || ((t->dw0 >> 25) & 3u) == 1u ||
-		    !(ty == UPIU_NOP_OUT || (ty == UPIU_COMMAND && op_ok)))
+		    !(ty == UPIU_NOP_OUT || q_ok || (ty == UPIU_COMMAND && op_ok)))
 			return 5;
 	}
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -178,8 +192,18 @@ static uint32_t submit(enum upiu type, uint8_t lun, const uint8_t *cdb, unsigned
 	if (ocs == 7 && (u->resp[6] || u->resp[7]))
 		ocs = 0;
 	if (ocs) { val("UFS OCS", ocs, C_RED); return 2; }
-	if (u->resp[0] != (type == UPIU_NOP_OUT ? 0x20 : 0x21)) { val("UFS RESP TYPE", u->resp[0], C_RED); return 3; }
-	if (type == UPIU_COMMAND && u->resp[7]) return 4;
+	uint8_t want = type == UPIU_NOP_OUT ? 0x20 : type == UPIU_QUERY ? 0x36 : 0x21;
+	if (u->resp[0] != want) { val("UFS RESP TYPE", u->resp[0], C_RED); return 3; }
+	if (type == UPIU_QUERY) {
+		g_qflag = u->resp[23] & 1;			/* flag value: low byte of BE32 value @20 (Linux MASK_QUERY_UPIU_FLAG_LOC) */
+		return u->resp[6] ? 6 : 0;			/* query response code */
+	}
+	if (type == UPIU_COMMAND && u->resp[7]) {
+		/* sense data: length at 32-33, fixed-format sense from 34 */
+		g_sense = (uint32_t)(u->resp[34 + 2] & 0xF) << 16 | (uint32_t)u->resp[34 + 12] << 8 | u->resp[34 + 13];
+		g_status = u->resp[7];
+		return 4;
+	}
 	return 0;
 }
 
@@ -235,11 +259,27 @@ int ufs_read_gpt_zuma(void)
 	}
 	say(g_dword ? "UFS UNITS: DWORD (STANDARD)" : "UFS UNITS: BYTES (EXYNOS)", C_GREEN);
 
+	/* fDeviceInit handshake: SET FLAG, then READ FLAG until the device clears it */
+	{
+		static const uint8_t setf[1] = { 0x06 }, readf[1] = { 0x05 };
+		uint32_t q = submit(UPIU_QUERY, 0, setf, 1, DIR_NONE, 0, 0);
+		val("UFS SET fDeviceInit RC", q, q ? C_RED : C_GREEN);
+		uint64_t e = now() + 5 * cntfrq();
+		int polls = 0;
+		do {
+			q = submit(UPIU_QUERY, 0, readf, 1, DIR_NONE, 0, 0);
+			polls++;
+		} while (!q && g_qflag && now() < e);
+		val("UFS fDeviceInit (0=DONE)", g_qflag, (!q && !g_qflag) ? C_GREEN : C_RED);
+		val("UFS fDeviceInit POLLS", polls, C_CYAN);
+	}
+
 	static const uint8_t tur[6] = { 0x00 };
 	rc = 4;
 	for (int i = 0; i < 5 && rc == 4; i++)		/* first command: UNIT ATTENTION */
 		rc = submit(UPIU_COMMAND, 0, tur, 6, DIR_NONE, 0, 0);
 	val("UFS TEST UNIT READY RC", rc, rc ? C_YELLOW : C_GREEN);
+	if (rc == 4) { val(" STATUS", g_status, C_YELLOW); val(" SENSE KEY/ASC/ASCQ", g_sense, C_YELLOW); }
 
 	static const uint8_t cap10[10] = { 0x25 };
 	rc = 4;
