@@ -50,3 +50,10 @@ blacktop/darwin-xnu-build and `xnu/patches/`:
 
 The `bootimg` job packs kernel + `mkadt_caiman.py` ADT into `a_fmt_avbnone.img`, the format
 caiman's ABL accepted at Gate 0. Boot it RAM-only: `fastboot boot a_fmt_avbnone.img`.
+
+## XNU boot log
+- 2026-11-13 run 3: CI kernel (run 43536482508, all 90 patches incl. 0093) as
+  `a_fmt_avbnone.img` with an embedded KOMOXNU payload. ABL accepted it and left fastboot.
+  No reset, no adb/fastboot and no USB device for 70+ s. The screen hasn't been checked yet.
+- 2026-11-13 run 3 result (reported by the user): **XNU kernel log text on screen**. XNU runs on
+  caiman. Where it stops hasn't been transcribed yet (komodo stops at UFS / root device).
