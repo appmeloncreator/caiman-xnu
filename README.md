@@ -136,3 +136,6 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
   nxprov create`): daemons keep running, no panic.
 - 2026-11-14: boot_a/boot_b flashed with CI run 43590221176 (sha256 9e90845b...): patch 0095 = iPhone X logical size
   (1125x2436) on the 1280x2856 panel + status overlay band (SW/PR/surface + last 10 console lines).
+- 2026-11-14: **🍎 MILESTONE: APPLE LOGO ON THE PIXEL 9 PRO.** With 0095 (iPhone X logical size 1125x2436 centred
+  on the 1280x2856 panel) backboardd renders and presents the Apple logo, the first iOS-drawn image on caiman.
+  The earlier black frame came from iOS being told the panel was 1280x2856, a size no iPhone has.
