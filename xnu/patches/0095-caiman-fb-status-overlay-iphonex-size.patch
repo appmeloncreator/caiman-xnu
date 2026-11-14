@@ -10,7 +10,7 @@ caiman: status overlay on the panel; present the iPhone X size on larger panels
    large text, refreshed per frame and twice a second. tegufb_status=0: off.
 
 diff --git a/iokit/Kernel/arm/TeguFramebuffer.cpp b/iokit/Kernel/arm/TeguFramebuffer.cpp
-index b9f1835..b8b2a1d 100644
+index b9f1835..05676b9 100644
 --- a/iokit/Kernel/arm/TeguFramebuffer.cpp
 +++ b/iokit/Kernel/arm/TeguFramebuffer.cpp
 @@ -115,6 +115,14 @@ public:
@@ -71,7 +71,7 @@ index b9f1835..b8b2a1d 100644
  		if (src != 0 && bpe == 4) {
  			for (int32_t y = 0; y < h; y++) {
  				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
-@@ -399,6 +420,131 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -399,6 +420,148 @@ AppleCLCD::present(const uint8_t *rec)
  		}
  		s->release();
  	}
@@ -118,6 +118,23 @@ index b9f1835..b8b2a1d 100644
 +	}
 +}
 +
++/* strstr is not available to IOKit C++ here */
++static bool
++tegu_has(const char *hay, const char *needle)
++{
++	for (; *hay; hay++) {
++		const char *a = hay, *b = needle;
++		while (*a && *b && *a == *b) {
++			a++;
++			b++;
++		}
++		if (*b == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
 +static char *
 +tegu_fmt_u(char *p, uint64_t v)
 +{
@@ -158,7 +175,7 @@ index b9f1835..b8b2a1d 100644
 +			char c = buf[i];
 +			if (c == '\n') {
 +				fCur[fCurLen] = 0;
-+				if (fCurLen && !strstr(fCur, "trust cache") && !strstr(fCur, "shared_region")) {
++				if (fCurLen && !tegu_has(fCur, "trust cache") && !tegu_has(fCur, "shared_region")) {
 +					strlcpy(fLine[fLineHead % 10], fCur, sizeof(fLine[0]));
 +					fLineHead++;
 +				}
