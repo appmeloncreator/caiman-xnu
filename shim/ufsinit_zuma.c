@@ -29,6 +29,12 @@
 #define UNIPRO	0x13280000UL
 #define PMA	0x13204000UL
 #define SYSREG	0x13020000UL
+/* UFS pads: pinctrl_hsi2ufs @0x13060000, bank gph5 at +0x0 (zumapro DT/pinctrl in
+ * linux-omarchy-mobile): gph5-0 = device refclk, gph5-1 = device RST_n, both
+ * function 2. Bank regs: CON +0x0, DAT +0x4, PUD +0x8, DRV +0xC (4 bits per pin).
+ * Run 6: PHY calibrated, but DME_LINKSTARTUP failed 3x. Linux notes zumapro pads
+ * coming back as plain inputs -> "host saw no device however often it reset it". */
+#define GPH5	0x13060000UL
 #define PMU_UFS_ISO 0x15463EC0UL	/* komodo: ufs-phy-iso bit0, secure (READ ONLY here) */
 
 static inline uint32_t rd(uintptr_t a) { return *(volatile uint32_t *)a; }
@@ -209,6 +215,23 @@ int ufs_cold_init_zuma(void)
 	if (acg & 1)
 		wr(VS + 0x100, acg & ~1u);
 
+	/* UFS pads: report, then select function 2 for refclk + RST_n if needed */
+	{
+		uint32_t con = rd(GPH5 + 0x0), dat = rd(GPH5 + 0x4), pud = rd(GPH5 + 0x8), drv = rd(GPH5 + 0xC);
+		val("UFS PAD CON (WANT ..22)", con, (con & 0xFF) == 0x22 ? C_GREEN : C_YELLOW);
+		val("UFS PAD DAT", dat, C_CYAN);
+		val("UFS PAD PUD", pud, C_CYAN);
+		val("UFS PAD DRV", drv, C_CYAN);
+		if ((con & 0xFF) != 0x22) {
+			wr(GPH5 + 0x0, (con & ~0xFFu) | 0x22);		/* func 2 on pins 0,1 */
+			wr(GPH5 + 0x8, pud & ~0xFFu);			/* no pull */
+			wr(GPH5 + 0xC, (drv & ~0xFu) | 0x2);		/* refclk drive 2 */
+			__asm__ volatile("dsb sy" ::: "memory");
+			udelay(100);
+			val("UFS PAD CON AFTER", rd(GPH5 + 0x0), (rd(GPH5) & 0xFF) == 0x22 ? C_GREEN : C_RED);
+		}
+	}
+
 	if (host_enable()) { say("UFS HCE DID NOT COME UP"); return 2; }
 	val("UFS HCE OK HCS", rd(HCI + 0x30), C_GREEN);
 
@@ -222,6 +245,7 @@ int ufs_cold_init_zuma(void)
 		uint32_t hcs = rd(HCI + 0x30);
 		val("UFS LINKSTARTUP RES", r, r ? C_RED : C_GREEN);
 		val("UFS HCS", hcs, C_CYAN);
+		if (r) { val("UFS IS", rd(HCI + 0x20), C_CYAN); val("UFS UECPA", rd(HCI + 0x38), C_CYAN); val("UFS UECDL", rd(HCI + 0x3C), C_CYAN); }
 		up = r == 0 && (hcs & 1);
 	}
 	if (!up) { say("UFS LINK DOWN"); return 7; }
