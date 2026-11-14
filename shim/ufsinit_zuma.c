@@ -35,6 +35,13 @@
  * Run 6: PHY calibrated, but DME_LINKSTARTUP failed 3x. Linux notes zumapro pads
  * coming back as plain inputs -> "host saw no device however often it reset it". */
 #define GPH5	0x13060000UL
+/* UFS device VCC: fixed regulator switched by GPIO gpp0-1, active high, always-on
+ * (linux-omarchy-mobile zumapro-tegu.dts "UFS VCC, switched by gpp0-1 as on stock";
+ * caiman's live DT has fixedregulator@0 and pinctrl@10840000/gpp0). gpp0 = bank 0
+ * of pinctrl_peric0 @0x10840000: CON +0x0 (4 bits/pin, 1 = output), DAT +0x4.
+ * ABL's UFS shutdown sends POWER DOWN, after which VCC may be cut: then no reset
+ * or link startup can reach the device (run 7: pads fixed, link still down). */
+#define GPP0	0x10840000UL
 #define PMU_UFS_ISO 0x15463EC0UL	/* komodo: ufs-phy-iso bit0, secure (READ ONLY here) */
 
 static inline uint32_t rd(uintptr_t a) { return *(volatile uint32_t *)a; }
@@ -229,6 +236,22 @@ int ufs_cold_init_zuma(void)
 			__asm__ volatile("dsb sy" ::: "memory");
 			udelay(100);
 			val("UFS PAD CON AFTER", rd(GPH5 + 0x0), (rd(GPH5) & 0xFF) == 0x22 ? C_GREEN : C_RED);
+		}
+	}
+
+	/* UFS VCC (gpp0-1): report, then drive output-high if it is not already */
+	{
+		uint32_t con = rd(GPP0 + 0x0), dat = rd(GPP0 + 0x4);
+		int on = ((con >> 4) & 0xF) == 1 && (dat & 2);
+		val("UFS VCC GPP0 CON (PIN1=1)", con, on ? C_GREEN : C_YELLOW);
+		val("UFS VCC GPP0 DAT (BIT1=1)", dat, on ? C_GREEN : C_YELLOW);
+		if (!on) {
+			wr(GPP0 + 0x4, dat | 2);			/* level first, then output */
+			wr(GPP0 + 0x0, (con & ~0xF0u) | 0x10);
+			__asm__ volatile("dsb sy" ::: "memory");
+			udelay(10000);				/* VCC ramp before RST_n */
+			val("UFS VCC ON: CON", rd(GPP0 + 0x0), C_GREEN);
+			val("UFS VCC ON: DAT", rd(GPP0 + 0x4), C_GREEN);
 		}
 	}
 

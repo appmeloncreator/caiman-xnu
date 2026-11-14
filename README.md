@@ -72,3 +72,5 @@ caiman's ABL accepted at Gate 0. Boot it RAM-only: `fastboot boot a_fmt_avbnone.
 - 2026-11-13 run 5 result (user photo): CAP 1383FF1F, HCS 10F (UPMCRS 1), WDTs 0. Cold init: PMU ISO bit0=1 (ok, no write), HCE back after RST_n + SW reset, lanes RX/TX = 2/2, no DME failures. **Stopped at PHY RX calibration timeout, lane 0** (rc 0xF): the gs101 PHY pre-init table doesn't fit zumapro.
 - 2026-11-13 run 6: zumapro PHY table + cal-done + pre-link (out-ufs2, sha256 f8e47bc5...). ABL accepted it. Result on screen not read yet.
 - 2026-11-13 run 6 result (user photo): PMA[0x0B] reads 44 (PHY writes stick), **no RX cal timeout**. DME_LINKSTARTUP fails on all 3 tries (red, value unreadable), UFS LINK DOWN, rc 7.
+- 2026-11-13 run 7: + UFS pad setup and link error dump (out-ufs3, sha256 0a3de1a6...). ABL accepted it. Result on screen not read yet.
+- 2026-11-13 run 7 result (user photo): UFS PAD CON was **0x21**: refclk pad gph5-0 in func 1 (GPIO), not UFS. Fixed to 0x22 (AFTER reads 22, green). LINKSTARTUP still fails 3x, rc 7; IS/UECPA/UECDL unreadable.
