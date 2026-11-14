@@ -144,3 +144,6 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
   the requests (OFF n on the status line).
 - 2026-11-14: boot_a/boot_b flashed with CI run 43593729341 (sha256 ede60bdc...): 0096 keep display on +
   0097 GPIO keys (power gpa4-0, vol- gpa4-1, vol+ gpa6-2, active low, ADT /tegu-keys).
+- 2026-11-14: stuck on the Apple logo for over an hour; SpringBoard and others crash-loop; clock reads 1969-12-31
+  (no RTC driver). boot_a/boot_b flashed with CI run 43598687340 (sha256 fe12c593...): 0098 crash summary
+  (per-process counts, last crash and signal, last exit reason) on the status band.
