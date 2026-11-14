@@ -11,8 +11,9 @@
  * pulse + host SW reset + HCE + PHY pre-init + DME_LINKSTARTUP.
  *
  * zumapro addresses: hakios-komodo STATUS-komodo.md (DT ufs@13200000 reg[]),
- * matching caiman's live DT node names. The PHY tables are gs101's (UNVERIFIED for
- * zumapro: if RX calibration times out, that is the first suspect).
+ * matching caiman's live DT node names. PHY table, cal-done register and the
+ * zumapro pre-link differences come from linux-omarchy-mobile (PR #22 phy-zumapro-ufs.c,
+ * ufs-exynos.c zumapro_ufs_pre_link). Run 5 with gs101's table: RX cal timeout lane 0.
  *
  * Conservative vs PixOS: never writes the PMU (komodo got an SError there; it only
  * reports the isolation bit), stays in PWM-G1 (no HS switch), and never touches the
@@ -21,7 +22,7 @@
 #include <stdint.h>
 #include "console.h"
 #include "fb.h"
-#include "ufsphy_tables.h"
+#include "ufsphy_zumapro.h"
 
 #define HCI	0x13200000UL
 #define VS	0x13201100UL
@@ -134,7 +135,8 @@ static int prelink(uint32_t comp_abl)
 	uint32_t comp = comp_abl;
 	if (comp < 40 || comp > 320) { val("UFS COMP IMPLAUSIBLE", comp, C_RED); return 2; }
 	uint64_t mclk = 16000000000ULL / comp;
-	uint32_t period = (uint32_t)((1000000000ULL + mclk - 1) / mclk);
+	/* zumapro: Google rounds ties down (nearest), not up as gs101 */
+	uint32_t period = (uint32_t)(1000000000ULL / mclk + ((1000000000ULL % mclk) > (mclk / 2)));
 	uint32_t rx_lr = (uint32_t)(1000ULL * mclk / 1000000);
 	uint32_t tx_lr = (uint32_t)(3200ULL * mclk / 1000000);
 	wr(UNIPRO + 0x44, comp);
@@ -145,13 +147,14 @@ static int prelink(uint32_t comp_abl)
 	if (lrx != 2 || ltx != 2)
 		return 3;
 	dme_set(0x200, 0, 0x40);
+	dme_set(0x202, 0, 0x22);			/* zumapro only */
 	for (uint32_t l = 0; l < lrx; l++) {
 		dme_set(0x12, MIB_RX(l), period);
 		dme_set(0x11, MIB_RX(l), 0);
 		dme_set(0x1B, MIB_RX(l), rx_lr >> 16 & 0xFF);
 		dme_set(0x1C, MIB_RX(l), rx_lr >> 8 & 0xFF);
 		dme_set(0x1D, MIB_RX(l), rx_lr & 0xFF);
-		dme_set(0x2f, MIB_RX(l), 0x69);
+		dme_set(0x2f, MIB_RX(l), 0x79);	/* zumapro (gs101: 0x69) */
 		dme_set(0x84, MIB_RX(l), 0x1);
 		dme_set(0x25, MIB_RX(l), 0xf6);
 	}
@@ -170,15 +173,16 @@ static int prelink(uint32_t comp_abl)
 	dme_set(0x3001, 0, 1);
 	dme_set(0x4021, 0, 1);
 	dme_set(0x4020, 0, 1);
-	dme_set(0xA006, 0, 0x8000);
+	/* (gs101's 0xA006 = 0x8000 is not in zumapro_ufs_pre_link) */
 	if (fails) { val("UFS PRELINK DME FAILS", fails, C_RED); return 4; }
 
 	/* PHY pre-init (gs101 table; komodo saw PMA writes not stick while the link
 	 * was in H8 - after SW reset + RST_n they may). Read one back as a check. */
-	phy_write(ufsphy_pre_init_cfg, sizeof ufsphy_pre_init_cfg / sizeof ufsphy_pre_init_cfg[0]);
-	val("UFS PMA[0x43] WANT 10", rd(PMA + (0x043 << 2)), C_CYAN);
+	phy_write(ufsphy_zumapro_pre_init, sizeof ufsphy_zumapro_pre_init / sizeof ufsphy_zumapro_pre_init[0]);
+	val("UFS PMA[0x0B] WANT 44", rd(PMA + (0x00b << 2)), C_CYAN);
 	for (uint32_t l = 0; l < lrx; l++)
-		if (poll(PMA + ((0x338 + l * 0x200) << 2), 0x8, 0x8, 40000)) {
+		if (poll(PMA + ZUMAPRO_CAL_DONE + l * ZUMAPRO_LANE_STRIDE, 0x1, 0x1, 40000)) {
+			val("UFS PHY CALDONE REG", rd(PMA + ZUMAPRO_CAL_DONE + l * ZUMAPRO_LANE_STRIDE), C_YELLOW);
 			val("UFS PHY RXCAL TIMEOUT LANE", l, C_YELLOW);
 			return 5;
 		}
