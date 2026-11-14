@@ -92,7 +92,7 @@ jobs:
           # Full iOS boot from the HFS+ root in userdata (ios-sweet's boot-args, one CPU first).
           # ufsrw/rootrw: the root is writable (tegu_ufs still refuses writes outside userdata).
           # panicreset=0 keeps a panic on screen.
-          CMDLINE: debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 panicreset=0
+          CMDLINE: debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 panicreset=0 tegusample=launchd,launchd_cache_lo,backboardd,SpringBoard tegufb_noconsole=1
         run: |
           K=$(ls k/kernel.development.* k/kernel.release.* 2>/dev/null | head -1)
           echo "kernel: $K"; test -n "$K"

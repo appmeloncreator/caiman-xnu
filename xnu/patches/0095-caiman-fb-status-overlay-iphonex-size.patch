@@ -1,0 +1,205 @@
+caiman: status overlay on the panel; present the iPhone X size on larger panels
+
+1. 0061 only presented the iPhone X logical size (1125x2436) on panels
+   SMALLER than it (sweet 1080x2400). caiman is 1280x2856, so iOS was told
+   1280x2856, a size no iPhone has. Always present 1125x2436 (centred,
+   negative offsets; tegufb_native=1 keeps the panel size).
+2. With tegufb_noconsole=1 the console vanishes at the first GUI frame. A
+   black band at the top now shows swaps/presents/last surface and the last
+   10 console lines (shared-cache "not in trust cache" spam filtered) in
+   large text, refreshed per frame and twice a second. tegufb_status=0: off.
+
+diff --git a/iokit/Kernel/arm/TeguFramebuffer.cpp b/iokit/Kernel/arm/TeguFramebuffer.cpp
+index b9f1835..b8b2a1d 100644
+--- a/iokit/Kernel/arm/TeguFramebuffer.cpp
++++ b/iokit/Kernel/arm/TeguFramebuffer.cpp
+@@ -115,6 +115,14 @@ public:
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
++	uint64_t      fPresents;      /* frames copied to the panel */
++	uint32_t      fLastId, fLastW, fLastH;  /* last presented layer-0 surface */
++	uint64_t      fLogPos;        /* status overlay: console log reader */
++	char          fLine[10][64];  /* last console lines (noise filtered) */
++	char          fCur[64];
++	uint32_t      fCurLen, fLineHead;
++	bool          fOverlay;       /* boot-arg tegufb_status (default 1) */
++	void          drawStatus(void);
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -170,7 +178,10 @@ AppleCLCD::start(IOService *provider)
+ 	PE_parse_boot_argn("tegufb_native", &native, sizeof(native));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-	if (!native && fWidth <= TEGU_FB_LOGICAL_W && fHeight <= TEGU_FB_LOGICAL_H) {
++	/* caiman: also for panels LARGER than the iPhone X (1280x2856): iOS only lays
++	 * out on screen sizes it knows. Negative offsets centre the 1125x2436 image
++	 * on the panel; present() clips it. */
++	if (!native) {
+ 		fLogicalW = TEGU_FB_LOGICAL_W;
+ 		fLogicalH = TEGU_FB_LOGICAL_H;
+ 	}
+@@ -195,6 +206,9 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("tegufb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	uint32_t status = 1;
++	PE_parse_boot_argn("tegufb_status", &status, sizeof(status));
++	fOverlay = status != 0;
+ 	fVsync->setTimeoutUS(TEGU_FB_VSYNC_US);
+ 
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+@@ -255,6 +269,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	if (rec != NULL) {
+ 		fb->present(rec);
+ 		IOFreeData(rec, TEGU_FB_SWAP_REC_SIZE);
++	} else if (fb->fOverlay && fb->fConsolePaused && (count % 30) == 0) {
++		fb->drawStatus();
+ 	}
+ 	sender->setTimeoutUS(TEGU_FB_VSYNC_US);
+ }
+@@ -390,6 +406,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 		    s->memory == NULL || last > s->memory->getLength()) {
+ 			src = 0;
+ 		}
++		if (layer == 0) {
++			fLastId = id;
++			fLastW = s->width;
++			fLastH = s->height;
++		}
+ 		if (src != 0 && bpe == 4) {
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+@@ -399,6 +420,131 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 		s->release();
+ 	}
++	fPresents++;
++	if (fOverlay) {
++		drawStatus();
++	}
++}
++
++/*
++ * caiman status overlay (patch 0095): with tegufb_noconsole=1 the console
++ * text disappears at the first GUI frame, so nothing on screen says what iOS
++ * does next. Draw a black band at the top of the panel with a big status line
++ * (swaps, presented frames, last layer-0 surface) and the last 10 console
++ * lines in large text, minus the per-process shared-cache warnings
++ * ("not in trust cache", one per subcache). Glyphs: XNU's iso_font (8x16,
++ * bit 0 = leftmost pixel). boot-arg tegufb_status=0 turns it off.
++ */
++extern "C" unsigned char iso_font[256 * 16];
++extern "C" uint32_t tegu_log_copy(uint64_t *pos, char *out, uint32_t max);
++
++static void
++tegu_draw_text(uintptr_t pix, uint32_t rowbytes, uint32_t pw, uint32_t x0, uint32_t y0,
++    const char *str, uint32_t scale, uint32_t color)
++{
++	for (uint32_t i = 0; str[i]; i++) {
++		const unsigned char *g = iso_font + ((unsigned char)str[i]) * 16;
++		uint32_t cx = x0 + i * 8 * scale;
++		if (cx + 8 * scale > pw) {
++			break;
++		}
++		for (uint32_t gy = 0; gy < 16; gy++) {
++			for (uint32_t sy = 0; sy < scale; sy++) {
++				volatile uint32_t *row = (volatile uint32_t *)(pix +
++				    (uint64_t)(y0 + gy * scale + sy) * rowbytes);
++				for (uint32_t gx = 0; gx < 8; gx++) {
++					uint32_t c = (g[gy] & (1u << gx)) ? color : 0xff000000u;
++					for (uint32_t sx = 0; sx < scale; sx++) {
++						row[cx + gx * scale + sx] = c;
++					}
++				}
++			}
++		}
++	}
++}
++
++static char *
++tegu_fmt_u(char *p, uint64_t v)
++{
++	char t[24];
++	int n = 0;
++	do {
++		t[n++] = (char)('0' + v % 10);
++		v /= 10;
++	} while (v && n < 20);
++	while (n) {
++		*p++ = t[--n];
++	}
++	*p = 0;
++	return p;
++}
++
++static char *
++tegu_fmt_s(char *p, const char *s)
++{
++	while (*s) {
++		*p++ = *s++;
++	}
++	*p = 0;
++	return p;
++}
++
++void
++AppleCLCD::drawStatus(void)
++{
++	/* 1. pull new console bytes, keep the last 10 complete lines */
++	static char buf[4096];
++	for (int rounds = 0; rounds < 64; rounds++) {
++		uint32_t n = tegu_log_copy(&fLogPos, buf, sizeof(buf));
++		if (n == 0) {
++			break;
++		}
++		for (uint32_t i = 0; i < n; i++) {
++			char c = buf[i];
++			if (c == '\n') {
++				fCur[fCurLen] = 0;
++				if (fCurLen && !strstr(fCur, "trust cache") && !strstr(fCur, "shared_region")) {
++					strlcpy(fLine[fLineHead % 10], fCur, sizeof(fLine[0]));
++					fLineHead++;
++				}
++				fCurLen = 0;
++			} else if (c >= 32 && c < 127 && fCurLen < sizeof(fCur) - 1) {
++				fCur[fCurLen++] = c;
++			}
++		}
++	}
++	/* 2. draw: black band, status line (scale 4), 10 log lines (scale 3) */
++	const uint32_t s1 = 4, s2 = 3;
++	uint32_t band = 16 * s1 + 8 + 10 * 16 * s2 + 8;
++	if (band > fHeight) {
++		return;
++	}
++	for (uint32_t y = 0; y < band; y++) {
++		volatile uint32_t *row = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++		for (uint32_t x = 0; x < fWidth; x++) {
++			row[x] = 0xff000000u;
++		}
++	}
++	char st[96], *p = st;
++	p = tegu_fmt_s(p, "SW ");
++	p = tegu_fmt_u(p, tegu_fb_swap_count);
++	p = tegu_fmt_s(p, " PR ");
++	p = tegu_fmt_u(p, fPresents);
++	p = tegu_fmt_s(p, " S");
++	p = tegu_fmt_u(p, fLastId);
++	p = tegu_fmt_s(p, " ");
++	p = tegu_fmt_u(p, fLastW);
++	p = tegu_fmt_s(p, "x");
++	p = tegu_fmt_u(p, fLastH);
++	tegu_draw_text(fPixels, fRowBytes, fWidth, 8, 4, st, s1, 0xff00ff00u);  /* green */
++	for (uint32_t k = 0; k < 10; k++) {
++		uint32_t idx = fLineHead >= 10 ? (fLineHead + k) % 10 : k;
++		if (fLineHead < 10 && k >= fLineHead) {
++			break;
++		}
++		tegu_draw_text(fPixels, fRowBytes, fWidth, 8, 16 * s1 + 8 + k * 16 * s2,
++		    fLine[idx], s2, k == 9 || (fLineHead < 10 && k == fLineHead - 1) ? 0xffffff00u : 0xffffffffu);
++	}
+ }
+ 
+ bool
