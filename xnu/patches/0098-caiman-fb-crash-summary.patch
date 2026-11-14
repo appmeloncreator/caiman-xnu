@@ -1,0 +1,213 @@
+caiman: crash summary on the status band
+
+SpringBoard and other processes crash and the phone sits on the Apple logo.
+Count the per-crash header lines (CRASH name[pid] sig N, patch 0043) per
+process and show the top three, the last crash with its signal, and the
+last exit reason text (CRASH name reason ...: text, patch 0044) in large
+yellow/orange text, so the cause is readable without a photo of the log.
+
+diff --git a/iokit/Kernel/arm/TeguFramebuffer.cpp b/iokit/Kernel/arm/TeguFramebuffer.cpp
+index 9b8489f..49004ec 100644
+--- a/iokit/Kernel/arm/TeguFramebuffer.cpp
++++ b/iokit/Kernel/arm/TeguFramebuffer.cpp
+@@ -124,6 +124,12 @@ public:
+ 	bool          fOverlay;       /* boot-arg tegufb_status (default 1) */
+ 	bool          fKeepOn;        /* boot-arg tegufb_keepon (default 1) */
+ 	uint32_t      fOffRequests;   /* RequestPowerChange(0) count */
++	char          fCrashName[8][20];  /* per-process crash counters (0098) */
++	uint32_t      fCrashCount[8];
++	uint32_t      fCrashTotal;
++	char          fLastCrash[48];
++	char          fLastReason[96];    /* text of the last "CRASH x reason ...: text" */
++	void          noteCrash(const char *line);
+ 	void          drawStatus(void);
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 
+@@ -468,6 +474,26 @@ tegu_draw_text(uintptr_t pix, uint32_t rowbytes, uint32_t pw, uint32_t x0, uint3
+ 	}
+ }
+ 
++static size_t
++tegu_strlen(const char *a)
++{
++	size_t n = 0;
++	while (a[n]) {
++		n++;
++	}
++	return n;
++}
++
++static bool
++tegu_streq(const char *a, const char *b)
++{
++	while (*a && *a == *b) {
++		a++;
++		b++;
++	}
++	return *a == *b;
++}
++
+ /* strstr is not available to IOKit C++ here */
+ static bool
+ tegu_has(const char *hay, const char *needle)
+@@ -511,6 +537,87 @@ tegu_fmt_s(char *p, const char *s)
+ 	return p;
+ }
+ 
++/* "CRASH name[pid] sig N ..." is the one header line per crash (0043). */
++void
++AppleCLCD::noteCrash(const char *line)
++{
++	if (line[0] != 'C' || line[1] != 'R' || line[2] != 'A' || line[3] != 'S' ||
++	    line[4] != 'H' || line[5] != ' ') {
++		return;
++	}
++	const char *n = line + 6, *b = n;
++	while (*b && *b != '[' && *b != ' ') {
++		b++;
++	}
++	if (*b == ' ' && tegu_has(b, " reason ")) {
++		/* "CRASH name reason ns N code 0x..: text" (0044): keep "name: text" */
++		const char *t = b;
++		while (*t && !(t[0] == ':' && t[1] == ' ')) {
++			t++;
++		}
++		char *o = fLastReason, *end = fLastReason + sizeof(fLastReason) - 1;
++		for (const char *c = n; c < b && o < end; c++) {
++			*o++ = *c;
++		}
++		if (*t) {
++			for (const char *c = t; *c && o < end; c++) {
++				*o++ = *c;
++			}
++		}
++		*o = 0;
++		return;
++	}
++	if (*b != '[' || b == n) {
++		return;                 /* a detail line of the same crash */
++	}
++	char name[20];
++	size_t len = (size_t)(b - n) < sizeof(name) - 1 ? (size_t)(b - n) : sizeof(name) - 1;
++	memcpy(name, n, len);
++	name[len] = 0;
++	fCrashTotal++;
++	int slot = -1, low = 0;
++	for (int i = 0; i < 8; i++) {
++		if (fCrashCount[i] && tegu_streq(fCrashName[i], name)) {
++			slot = i;
++			break;
++		}
++		if (fCrashCount[i] < fCrashCount[low]) {
++			low = i;
++		}
++	}
++	if (slot < 0) {
++		slot = low;             /* empty or least-crashing slot */
++		strlcpy(fCrashName[slot], name, sizeof(fCrashName[0]));
++		fCrashCount[slot] = 0;
++	}
++	fCrashCount[slot]++;
++	/* last crash: "name sig N" */
++	const char *sig = b;
++	while (*sig && !(sig[0] == 's' && sig[1] == 'i' && sig[2] == 'g' && sig[3] == ' ')) {
++		sig++;
++	}
++	char *o = fLastCrash, *end = fLastCrash + sizeof(fLastCrash) - 1;
++	for (const char *c = name; *c && o < end; c++) {
++		*o++ = *c;
++	}
++	if (*sig) {
++		const char *c = sig;
++		if (o < end) {
++			*o++ = ' ';
++		}
++		for (int k = 0; *c && *c != ' ' && o < end; k++, c++) {
++			*o++ = *c;      /* "sig" */
++		}
++		if (*c == ' ' && o < end) {
++			*o++ = *c++;
++		}
++		while (*c && *c != ' ' && o < end) {
++			*o++ = *c++;    /* number */
++		}
++	}
++	*o = 0;
++}
++
+ void
+ AppleCLCD::drawStatus(void)
+ {
+@@ -525,6 +632,7 @@ AppleCLCD::drawStatus(void)
+ 			char c = buf[i];
+ 			if (c == '\n') {
+ 				fCur[fCurLen] = 0;
++				noteCrash(fCur);
+ 				if (fCurLen && !tegu_has(fCur, "trust cache") && !tegu_has(fCur, "shared_region")) {
+ 					strlcpy(fLine[fLineHead % 10], fCur, sizeof(fLine[0]));
+ 					fLineHead++;
+@@ -537,7 +645,9 @@ AppleCLCD::drawStatus(void)
+ 	}
+ 	/* 2. draw: black band, status line (scale 4), 10 log lines (scale 3) */
+ 	const uint32_t s1 = 4, s2 = 3;
+-	uint32_t band = 16 * s1 + 8 + 10 * 16 * s2 + 8;
++	uint32_t crashY = 16 * s1 + 8, reasonY = crashY + 2 * 16 * s1;
++	uint32_t logY = reasonY + 2 * 16 * s2 + 8;
++	uint32_t band = logY + 10 * 16 * s2 + 8;
+ 	if (band > fHeight) {
+ 		return;
+ 	}
+@@ -561,12 +671,52 @@ AppleCLCD::drawStatus(void)
+ 	p = tegu_fmt_s(p, " OFF ");
+ 	p = tegu_fmt_u(p, fOffRequests);
+ 	tegu_draw_text(fPixels, fRowBytes, fWidth, 8, 4, st, s1, 0xff00ff00u);  /* green */
++	/* crash summary (yellow): top crashers by count, then the last crash */
++	char cl[128], *q = cl;
++	q = tegu_fmt_s(q, "CRASH ");
++	q = tegu_fmt_u(q, fCrashTotal);
++	bool used[8] = { false };
++	for (int r = 0; r < 3; r++) {
++		int best = -1;
++		for (int i = 0; i < 8; i++) {
++			if (!used[i] && fCrashCount[i] && (best < 0 || fCrashCount[i] > fCrashCount[best])) {
++				best = i;
++			}
++		}
++		if (best < 0) {
++			break;
++		}
++		used[best] = true;
++		q = tegu_fmt_s(q, " ");
++		q = tegu_fmt_s(q, fCrashName[best]);
++		q = tegu_fmt_s(q, " x");
++		q = tegu_fmt_u(q, fCrashCount[best]);
++	}
++	tegu_draw_text(fPixels, fRowBytes, fWidth, 8, crashY, cl, s1, 0xffffff00u);
++	if (fLastCrash[0]) {
++		char ll[64], *r = ll;
++		r = tegu_fmt_s(r, "LAST ");
++		r = tegu_fmt_s(r, fLastCrash);
++		tegu_draw_text(fPixels, fRowBytes, fWidth, 8, crashY + 16 * s1, ll, s1, 0xffffff00u);
++	}
++	if (fLastReason[0]) {
++		/* up to two lines of 52 characters at scale 3 */
++		char l1[56], l2[56];
++		size_t len = tegu_strlen(fLastReason), cut = len > 52 ? 52 : len;
++		memcpy(l1, fLastReason, cut);
++		l1[cut] = 0;
++		size_t rest = len > 52 ? (len - 52 > 52 ? 52 : len - 52) : 0;
++		memcpy(l2, fLastReason + cut, rest);
++		l2[rest] = 0;
++		tegu_draw_text(fPixels, fRowBytes, fWidth, 8, reasonY, l1, s2, 0xffff8000u);   /* orange */
++		tegu_draw_text(fPixels, fRowBytes, fWidth, 8, reasonY + 16 * s2, l2, s2, 0xffff8000u);
++	}
+ 	for (uint32_t k = 0; k < 10; k++) {
+ 		uint32_t idx = fLineHead >= 10 ? (fLineHead + k) % 10 : k;
+ 		if (fLineHead < 10 && k >= fLineHead) {
+ 			break;
+ 		}
+-		tegu_draw_text(fPixels, fRowBytes, fWidth, 8, 16 * s1 + 8 + k * 16 * s2,
++		tegu_draw_text(fPixels, fRowBytes, fWidth, 8, logY + k * 16 * s2,
+ 		    fLine[idx], s2, k == 9 || (fLineHead < 10 && k == fLineHead - 1) ? 0xffffff00u : 0xffffffffu);
+ 	}
+ }
