@@ -128,3 +128,7 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
   kernel text, no iOS screen visible (the console draws over any GUI in that build).
 - 2026-11-14: boot_a/boot_b reflashed (sha256 93e73894...): same kernel + tegufb_noconsole=1, so the console stops
   drawing at the first GUI swap and an iOS frame would show cleanly.
+- 2026-11-14 run (tegufb_noconsole=1 build, flashed): backboardd ran its IOKit lookups (IOK lines), then the
+  **kernel console stopped drawing and the screen went black**. With tegufb_noconsole=1 that only happens on the
+  first GUI swap, so **backboardd presented its first frame on caiman** (black). Waiting to see if a logo or
+  progress UI follows.
