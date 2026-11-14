@@ -132,3 +132,7 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
   **kernel console stopped drawing and the screen went black**. With tegufb_noconsole=1 that only happens on the
   first GUI swap, so **backboardd presented its first frame on caiman** (black). Waiting to see if a logo or
   progress UI follows.
+- 2026-11-14: after the black frame, the console showed Skywalk lines (`nexus register ... identityservicesd[52] ...
+  nxprov create`): daemons keep running, no panic.
+- 2026-11-14: boot_a/boot_b flashed with CI run 43590221176 (sha256 9e90845b...): patch 0095 = iPhone X logical size
+  (1125x2436) on the 1280x2856 panel + status overlay band (SW/PR/surface + last 10 console lines).
