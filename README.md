@@ -151,3 +151,8 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
   `LAST searchd sig 6`, `searchd: (none)`. **SpringBoard crash-loops** (9x) after backboardd drew the logo (5 swaps).
   Its signal and reason are not shown yet (the band showed only the last crash, searchd).
 - 2026-11-14: boot_a/boot_b flashed with CI run 43603082354 (sha256 4c11d0be...): 0099 per-process crash signal + heap-scan exception text.
+- 2026-11-14: **SpringBoard fix batch flashed.** userdata = image with caiman-springboard-tweaks.py (PixOS fixes:
+  BSUIVibrancyEffectViewDisabled, 48 HEIC wallpapers -> PNG + 18 main.caml, ExtensionKit
+  enforce_xpc_cache_code_signing off, 32 staged apps -> /Applications, device name), 46/46 OKAY, 356 s.
+  boot_a/boot_b = local pack (sha256 b071af83...): CI kernel run 43603082354 + ADT with the real D22AP /product
+  node (iPhone X identity, from the IPSW DeviceTree.d22ap.im4p; not in git) + shim UFSINIT.
