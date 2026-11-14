@@ -161,8 +161,16 @@ void con_hexrow(int row, const char *label, uint64_t value, uint32_t color)
 /* Auto-advancing log on top of con_hexrow. */
 static int g_logrow;
 void con_logreset(void) { g_logrow = 0; }
+/* SHIM_QUIET (make QUIET=1): a normal boot draws nothing; only errors (red) show. */
+#ifdef SHIM_QUIET
+#define QUIET_SKIP(color) do { if ((color) != C_RED) return; } while (0)
+#else
+#define QUIET_SKIP(color) do { (void)(color); } while (0)
+#endif
+
 void con_log(const char *label, uint64_t value, uint32_t color)
 {
+    QUIET_SKIP(color);
     int maxrows = (int)(g_h / (8 * 3 + 6));   /* same line height as con_hexrow */
     if (maxrows < 1) maxrows = 1;
     con_hexrow(g_logrow % maxrows, label, value, color);
@@ -171,6 +179,7 @@ void con_log(const char *label, uint64_t value, uint32_t color)
 
 void con_logstr(const char *s, uint32_t color)
 {
+    QUIET_SKIP(color);
     int maxrows = (int)(g_h / (8 * 3 + 6));
     if (maxrows < 1) maxrows = 1;
     int py = 8 + (g_logrow % maxrows) * (8 * 3 + 6);

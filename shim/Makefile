@@ -25,6 +25,10 @@ CFLAGS  += -DSHIM_WDT_OFF
 endif
 # UFSINIT=1: in the diag path (no payload), run the zumapro UFS cold re-init
 # (ufsinit_zuma.c) after the probes and print each step. Writes no storage media.
+QUIET ?= 0
+ifeq ($(QUIET),1)
+CFLAGS  += -DSHIM_QUIET
+endif
 UFSINIT ?= 0
 ifeq ($(UFSINIT),1)
 CFLAGS  += -DSHIM_UFSINIT

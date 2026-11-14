@@ -92,7 +92,7 @@ jobs:
           # Full iOS boot from the HFS+ root in userdata (ios-sweet's boot-args, one CPU first).
           # ufsrw/rootrw: the root is writable (tegu_ufs still refuses writes outside userdata).
           # panicreset=0 keeps a panic on screen.
-          CMDLINE: debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 panicreset=0 tegusample=launchd,launchd_cache_lo,backboardd,SpringBoard tegufb_noconsole=1
+          CMDLINE: debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 tegusample=- tegufb_noconsole=1 tegufb_quiet=1 tegufb_status=0
         run: |
           K=$(ls k/kernel.development.* k/kernel.release.* 2>/dev/null | head -1)
           echo "kernel: $K"; test -n "$K"
@@ -102,7 +102,7 @@ jobs:
             --cmdline="$CMDLINE"
           # UFSINIT=1: the shim undoes ABL's UFS shutdown and does fDeviceInit before
           # the jump, leaving UTRLBA in ABL's DMA area for tegu_ufs (patch 0094).
-          make -C shim CROSS=aarch64-linux-gnu- UFSINIT=1 Image
+          make -C shim CROSS=aarch64-linux-gnu- UFSINIT=1 QUIET=1 Image
           python3 -I mkavbvariants.py shim/Image out --payload payload.bin
           cd out && sha256sum *.img > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@v4
