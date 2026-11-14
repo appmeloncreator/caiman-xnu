@@ -103,3 +103,8 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
   `cannot mount root, errno = 19` -> `mount(N) failed`. tegu_ufs took the host over in ABL's DMA area, found
   userdata in the GPT, and read the block at userdata+1024 (Android's metadata-encrypted data: same bytes on every
   try). Expected failure: userdata is not the iOS HFS+ root yet.
+- 2026-11-13: **userdata flashed with the iOS 16.7.16 root** (ios-root-20H392.simg, 46/46 chunks OKAY,
+  379 s; Android's data erased, approved by the user). userdata is 0x1b5e215000 bytes, type raw.
+- 2026-11-13 run 14: full-boot kernel (CI run 43547559197, sha256 e1bbc429...): rd=ufsroot0 ufsrw=1 rootrw=1
+  launchd_unsecure_cache=1 ignition_level=1 unentitled_ios_sim_launch=1 wdt_test=no_user_checkin cpus=1
+  panicreset=0. Result on screen not read yet.
