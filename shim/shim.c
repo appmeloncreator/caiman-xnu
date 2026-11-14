@@ -66,6 +66,14 @@ static void diag_probes(void)
     probe_rd("WDT1CON", 0x10070000UL, C_YELLOW);
     con_logstr("PROBES DONE", C_GREEN);
     fb_decon_trigger();
+#if defined(SHIM_UFSINIT) && !defined(SHIM_HOST)
+    {
+        extern int ufs_cold_init_zuma(void);
+        int rc = ufs_cold_init_zuma();
+        con_log("UFS COLD INIT RC (0=OK)", (uint64_t)rc, rc ? C_RED : C_GREEN);
+        fb_decon_trigger();
+    }
+#endif
 }
 
 void shim_main(const void *fdt, uint64_t fb_override)
