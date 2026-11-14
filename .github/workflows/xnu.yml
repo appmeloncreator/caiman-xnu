@@ -89,9 +89,10 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q gcc-aarch64-linux-gnu
       - name: Shim + payload -> caiman boot image
         env:
-          # Kernel storage test: root on userdata, READ-ONLY (no ufsrw/rootrw: userdata
-          # still holds Android's data). panicreset=0 keeps a panic on screen.
-          CMDLINE: debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress wdt=-1 rd=ufsroot0 panicreset=0
+          # Full iOS boot from the HFS+ root in userdata (ios-sweet's boot-args, one CPU first).
+          # ufsrw/rootrw: the root is writable (tegu_ufs still refuses writes outside userdata).
+          # panicreset=0 keeps a panic on screen.
+          CMDLINE: debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 panicreset=0
         run: |
           K=$(ls k/kernel.development.* k/kernel.release.* 2>/dev/null | head -1)
           echo "kernel: $K"; test -n "$K"
