@@ -113,3 +113,6 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
   `TEST UNIT READY ok with mode 0x6`, `"userdata" on LUN 0: first block 0x2561e6, 112098 MiB, read-write`,
   `BSD root: ufsroot0`, `TEGU LOG: console log to the last 4100 KiB of the partition`, `hfs: iOSRoot:
   hfs_recording_init: creating the hotfile btree`, `hfs: created HFBT on iOSRoot`, `SMP --- sample 0`. Next: launchd.
+- 2026-11-13: **boot_a and boot_b flashed with the full-boot image** (CI run 43547559197, sha256 e1bbc429...)
+  at the user's request, so the phone starts the port without a computer (ABL -> shim -> XNU -> iOS root on
+  userdata). The bootloader and other partitions are untouched, and fastboot (Power + Vol Down) still works.
