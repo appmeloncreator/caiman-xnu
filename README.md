@@ -89,3 +89,5 @@ before anything else:
    instead: RST_n pulse + host SW reset + HCE, zumapro pre-link, zumapro PHY table, CAL_DONE
    at PMA+0xC74 (+lane*0x800) bit 0, then DME_LINKSTARTUP.
 PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufsinit_zuma.c`.
+- 2026-11-13 run 9: read-only GPT read (out-gpt, sha256 065b20cc...). Phone was put in fastboot by hand. Result on screen not read yet.
+- 2026-11-13 run 9 result (user photo): cold init RC 0, POSTLINK DME FAILS 0, UTRL base accepted. **NOP OUT timed out on all 10 tries** (doorbell never clears), GPT RC 2.

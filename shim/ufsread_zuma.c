@@ -95,10 +95,15 @@ struct ucd {
 	uint8_t resp[512];
 	struct { uint32_t lo, hi, rsvd, dbc; } prdt[4];
 };
-static struct utrd utrl[32] __attribute__((aligned(1024)));
-static struct ucd ucd __attribute__((aligned(128)));
-static uint8_t data[2 * BLOCK] __attribute__((aligned(4096)));
-static uint8_t ents[128 * 128] __attribute__((aligned(4096)));
+/* DMA buffers live in ABL's DMA area (see ufs_read_gpt_zuma); run 9 with the shim's
+ * own .bss buffers: NOP OUT never completed (doorbell stuck, 10/10 timeouts). */
+uint64_t g_abl_utrl;
+static struct utrd *utrl;		/* base + 0x0000, 1 KiB */
+static struct ucd *ucdp;		/* base + 0x1000 */
+static uint8_t *data;			/* base + 0x2000, 8 KiB */
+static uint8_t *ents;			/* base + 0x4000, 16 KiB */
+#define ABL_LO	0xf8800000ull		/* reserved-memory abl@f8800000 (caiman live DT) */
+#define ABL_HI	0xf9800000ull		/* 16 MiB as on bluejay: UNVERIFIED size on caiman */
 
 enum dir { DIR_NONE = 0, DIR_READ = 1 };	/* no write direction exists */
 enum upiu { UPIU_NOP_OUT = 0x00, UPIU_COMMAND = 0x01 };	/* no QUERY */
@@ -114,7 +119,7 @@ static uint32_t submit(enum upiu type, uint8_t lun, const uint8_t *cdb, unsigned
 	unsigned slot = type == UPIU_COMMAND ? 1 : 0;
 	uint32_t bit = 1u << slot;
 	struct utrd *t = &utrl[slot];
-	struct ucd *u = &ucd;
+	struct ucd *u = ucdp;
 	zero(t, sizeof *t);
 	zero(u, sizeof *u);
 	u->cmd[0] = type;
@@ -156,6 +161,7 @@ static uint32_t submit(enum upiu type, uint8_t lun, const uint8_t *cdb, unsigned
 		if (now() - st > cntfrq()) {
 			wr(HCI + 0x5C, bit);		/* UTRLCLR (write 1) */
 			val("UFS CMD TIMEOUT IS", rd(HCI + 0x20), C_RED);
+			val(" UTRD DW2 (OCS)", t->dw2, C_RED);
 			return 1;
 		}
 	__asm__ volatile("dsb sy" ::: "memory");
@@ -179,6 +185,18 @@ static uint32_t read_blocks(uint32_t lba, uint32_t n, void *buf)
 
 int ufs_read_gpt_zuma(void)
 {
+	uint64_t base = g_abl_utrl & ~0xfffull;
+	if (base < ABL_LO || base + 0x8000 > ABL_HI) {
+		val("UFS ABL UTRL OUTSIDE ABL AREA", g_abl_utrl, C_YELLOW);
+		base = 0xf9000000ull;		/* fallback: inside abl@f8800000 */
+	}
+	utrl = (struct utrd *)(uintptr_t)base;
+	ucdp = (struct ucd *)(uintptr_t)(base + 0x1000);
+	data = (uint8_t *)(uintptr_t)(base + 0x2000);
+	ents = (uint8_t *)(uintptr_t)(base + 0x4000);
+	zero(utrl, 0x8000);
+	val("UFS DMA BASE (ABL AREA)", base, C_CYAN);
+
 	int pf = post_link();
 	val("UFS POSTLINK DME FAILS", pf, pf ? C_RED : C_GREEN);
 

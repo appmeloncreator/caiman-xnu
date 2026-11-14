@@ -205,6 +205,13 @@ static int prelink(uint32_t comp_abl)
 int ufs_cold_init_zuma(void)
 {
 	say("UFS COLD INIT (ZUMAPRO)");
+	/* ABL's request list address, before our host reset clears it (komodo 0091:
+	 * the host's DMA may be fenced by the S2MPU to ABL's buffers). */
+	{
+		extern uint64_t g_abl_utrl;
+		g_abl_utrl = ((uint64_t)rd(HCI + 0x54) << 32) | rd(HCI + 0x50);
+		val("UFS ABL UTRLBA", g_abl_utrl, C_CYAN);
+	}
 	uint32_t hcs0 = rd(HCI + 0x30);
 	val("UFS HCS BEFORE", hcs0, C_CYAN);
 	val("UFS UPMCRS BEFORE", hcs0 >> 8 & 7, C_CYAN);
