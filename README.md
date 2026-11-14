@@ -116,3 +116,11 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
 - 2026-11-13: **boot_a and boot_b flashed with the full-boot image** (CI run 43547559197, sha256 e1bbc429...)
   at the user's request, so the phone starts the port without a computer (ABL -> shim -> XNU -> iOS root on
   userdata). The bootloader and other partitions are untouched, and fastboot (Power + Vol Down) still works.
+- 2026-11-13 run 14/15 (user photo, boot from flash): **launchd runs its boot tasks**: usermanagerd, dirs_cleaner,
+  `launchd logging initialized`, xpcroleaccountd, init_featureflags, auearlyboot (`No Early Boot Accessories ...
+  Exiting Early Boot`), tzinit (`Bad zoneinfo link: No such file or directory`, first-boot noise), FinishRestoreFromBackup,
+  finish_demo_restore, systemstats, prng_seedctl (`failed to load kernel prng seed: ... No such file or directory`,
+  first-boot noise), launchd_cache_loader (`Found valid port: 7683 Valid: 1`). The stall comes after that, cause unknown.
+- 2026-11-13: boot_a/boot_b reflashed (sha256 d6dbdde9...): same CI kernel (sha256 139ce076...), boot-args plus
+  tegusample=launchd,launchd_cache_lo,backboardd,SpringBoard to see where startup stalls after launchd_cache_loader.
+  The shim is the local aarch64-elf build. From now on the user wants flashed boot images, not RAM boots.
