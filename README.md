@@ -108,3 +108,8 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
 - 2026-11-13 run 14: full-boot kernel (CI run 43547559197, sha256 e1bbc429...): rd=ufsroot0 ufsrw=1 rootrw=1
   launchd_unsecure_cache=1 ignition_level=1 unentitled_ios_sim_launch=1 wdt_test=no_user_checkin cpus=1
   panicreset=0. Result on screen not read yet.
+- 2026-11-13 run 14 result (user photo): **iOS root mounted read-write from UFS.** `TEGU UFS: DMA in the bootloader's
+  area 0xf8ca8000-0xf8db8000 (non-cacheable)`, `taken over: IS 0x0 HCS 0xf ... BA 0x0:f8ca8000`, UIC errors all 0,
+  `TEST UNIT READY ok with mode 0x6`, `"userdata" on LUN 0: first block 0x2561e6, 112098 MiB, read-write`,
+  `BSD root: ufsroot0`, `TEGU LOG: console log to the last 4100 KiB of the partition`, `hfs: iOSRoot:
+  hfs_recording_init: creating the hotfile btree`, `hfs: created HFBT on iOSRoot`, `SMP --- sample 0`. Next: launchd.
