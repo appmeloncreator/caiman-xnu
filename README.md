@@ -74,3 +74,18 @@ caiman's ABL accepted at Gate 0. Boot it RAM-only: `fastboot boot a_fmt_avbnone.
 - 2026-11-13 run 6 result (user photo): PMA[0x0B] reads 44 (PHY writes stick), **no RX cal timeout**. DME_LINKSTARTUP fails on all 3 tries (red, value unreadable), UFS LINK DOWN, rc 7.
 - 2026-11-13 run 7: + UFS pad setup and link error dump (out-ufs3, sha256 0a3de1a6...). ABL accepted it. Result on screen not read yet.
 - 2026-11-13 run 7 result (user photo): UFS PAD CON was **0x21**: refclk pad gph5-0 in func 1 (GPIO), not UFS. Fixed to 0x22 (AFTER reads 22, green). LINKSTARTUP still fails 3x, rc 7; IS/UECPA/UECDL unreadable.
+- 2026-11-13 run 8: + UFS VCC gpp0-1 enable (out-ufs4, sha256 7aede1d4...). ABL accepted it. Result on screen not read yet.
+- 2026-11-13 run 8 result (user photo): **UFS LINK UP - DEVICE ANSWERS, COLD INIT RC 0.**
+  gpp0 CON 0x2011 / DAT 0x1: **UFS VCC (gpp0-1) was driven LOW by ABL** -> set high (DAT 0x3).
+  Refclk pad 0x21 -> 0x22. MCLK 0x7F28155 (133.33 MHz), lanes 2/2, PMA[0x0B]=44,
+  LINKSTARTUP res 0 on the first try, connected 2/2, DME_PEER_GET res 0, peer max RX HS gear 4.
+
+## UFS on zumapro: what ABL leaves behind, and the fix (verified on caiman)
+ABL's UFS shutdown leaves the device unreachable in three ways. All three have to be undone
+before anything else:
+1. **Device VCC off:** gpp0-1 (pinctrl_peric0 @0x10840000) output low. Drive it high, wait 10 ms.
+2. **Refclk pad as GPIO:** gph5-0 (pinctrl_hsi2ufs @0x13060000) func 1. Set func 2 (CON low byte 0x22).
+3. **Device in POWER DOWN, link in Hibern8:** Hibern8 exit can't recover this (komodo). Do a cold re-init
+   instead: RST_n pulse + host SW reset + HCE, zumapro pre-link, zumapro PHY table, CAL_DONE
+   at PMA+0xC74 (+lane*0x800) bit 0, then DME_LINKSTARTUP.
+PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufsinit_zuma.c`.
