@@ -142,3 +142,5 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
 - 2026-11-14: after the Apple logo the screen faded in dark steps to black: iOS auto-locked the display
   (RequestPowerChange 0 -> 0079 fade). Patch 0096 keeps the panel on by default (tegufb_keepon=1) and counts
   the requests (OFF n on the status line).
+- 2026-11-14: boot_a/boot_b flashed with CI run 43593729341 (sha256 ede60bdc...): 0096 keep display on +
+  0097 GPIO keys (power gpa4-0, vol- gpa4-1, vol+ gpa6-2, active low, ADT /tegu-keys).
