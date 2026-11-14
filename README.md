@@ -159,3 +159,6 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
 - 2026-11-14: **🎉 MILESTONE: iOS BOOTS PAST THE APPLE LOGO ON THE PIXEL 9 PRO** (user report), with the SpringBoard
   fix batch: real D22AP /product (iPhone X identity) + PixOS tweaks (vibrancy off, PNG wallpapers, ExtensionKit
   flag, stock apps). Boots standalone from boot_a/boot_b + userdata.
+- 2026-11-14: boot_a/boot_b flashed with the clean boot (local pack sha256 cfb22ae6..., CI kernel run 43615454284):
+  0100 tegufb_quiet + tegutime=1794673808 + IORTC published (no 30 s wait), shim QUIET=1, status band and sampler
+  off, kprintf spam off. ADT with D22AP /product.
