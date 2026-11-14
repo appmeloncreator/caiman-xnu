@@ -66,3 +66,7 @@ caiman's ABL accepted at Gate 0. Boot it RAM-only: `fastboot boot a_fmt_avbnone.
   <string>Apple_HFS</string></dict>` and `Failed to write boot-picker-bringup-reason to NVRAM.`
   **Kernel reaches BSD init and waits for the root device** (no Apple_HFS IOMedia), as expected:
   no UFS driver is attached and no iOS root exists yet.
+- 2026-11-13 run 4: UFS cold-init diag (`make UFSINIT=1`, out-ufs/a_fmt_avbnone.img,
+  sha256 b702470d...). ABL accepted it and left fastboot. Result on screen not read yet.
+- 2026-11-13 run 5: same UFS diag image again, from a clean Android -> adb reboot bootloader path. ABL accepted it and left fastboot. Result on screen not read yet.
+- 2026-11-13 run 5 result (user photo): CAP 1383FF1F, HCS 10F (UPMCRS 1), WDTs 0. Cold init: PMU ISO bit0=1 (ok, no write), HCE back after RST_n + SW reset, lanes RX/TX = 2/2, no DME failures. **Stopped at PHY RX calibration timeout, lane 0** (rc 0xF): the gs101 PHY pre-init table doesn't fit zumapro.
