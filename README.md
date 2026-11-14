@@ -1,0 +1,52 @@
+# caiman-port: iOS/XNU bring-up for the Pixel 9 Pro (caiman, Tensor G4 / zumapro)
+
+Based on [hakios-komodo](https://github.com/plusminusios/hakios-komodo) (Pixel 9 Pro XL, same SoC).
+The approach for later stages (UFS cold re-init, lock screen) comes from PixOS (Pixel 6a).
+
+## Observed on this phone (adb, read-only, 2026-11-13)
+- Build `ZP11.260918.007` (Android canary), bootloader `ripcurrentpro-17.0-16268957`
+- `ro.boot.flash.locked=0`: the bootloader is **already unlocked**
+- CPUs: 4x A520 (0xd80), 3x A720 (0xd81), 1x X4 (0xd82); MPIDRs 0x000..0x700
+- Panel: native 1280x2856 (Android currently renders at 960x2142)
+- DT node addresses (from `/proc/device-tree` names, see `dt-nodes.txt`):
+  GIC `0x10400000`, UFS `0x13200000`, USB `0x11210000`, DECON `0x19470000`,
+  DPP `0x19900000`, WDT `0x10060000`/`0x10070000`, `abl@f8800000` reserved,
+  DRAM banks 0x80000000 + 0x880000000..0xb80000000 (2 GiB each, 16 GiB total)
+- Touch: Synaptics (`syna_touch`) on `spi@111D0000`; PMIC S2MPG14/15. These match komodo.
+
+## Changes from komodo
+- `shim/console.h`: panel 1280x2856 (komodo is 1344x2992)
+- `shim/Makefile`, `shim/test.sh`: macOS toolchain (`brew install aarch64-elf-gcc`)
+
+## Build
+    cd shim && make && make diag      # -> shim-boot-diag.img
+    bash test.sh                      # offline checks
+
+## Gate 0 (RAM-only, writes nothing to the phone)
+    adb reboot bootloader
+    fastboot getvar product           # must say caiman
+    fastboot boot shim-boot-diag.img
+
+Expected: a black screen with text lines STAGE / FDT / MEM / GICD / CPUS / FB,
+then "no KOMOXNU payload" and the PROBES lines. The shim then halts.
+Hold Power (+ Vol Down) to force a reboot back to Android or fastboot.
+
+## Boot log
+- 2026-11-13 run 1: `shim-boot-diag.img` (plain v4, no AVB footer). fastboot "Booting OKAY",
+  but the phone stayed in fastboot. ABL refused it, same as komodo.
+- 2026-11-13 run 2: `out/a_fmt_avbnone.img` (MZ/flags 0xa header, unsigned AVB footer from
+  `mkavbvariants.py`). Phone left fastboot within 2 s, and neither adb nor fastboot came back
+  for 70+ s. This fits the shim running and parking (it doesn't use USB). The screen hasn't been checked yet.
+- 2026-11-13 run 2 result (reported by the user): **text on a black screen**. The shim runs on caiman:
+  the framebuffer console draws, and ABL accepts the MZ/flags 0xa + unsigned AVB footer format.
+  The on-screen values (STAGE/FDT/MEM/GICD/CPUS/FB/PROBES) haven't been transcribed yet.
+
+## XNU kernel build (GitHub Actions)
+`.github/workflows/xnu.yml` builds xnu-8796 (macOS 13.5 sources) on a macos-14 runner with
+blacktop/darwin-xnu-build and `xnu/patches/`:
+- 0001-0081: the ios-sweet/ios-tegu series (MIT, dipa-studio/ios-sweet lineage)
+- 0082, 0083, 0085-0089: komodo zumapro patches (plusminusios/hakios-komodo)
+- 0084-caiman-runtime-early-fb: komodo's 0084 with the caiman panel size (1280x2856)
+
+The `bootimg` job packs kernel + `mkadt_caiman.py` ADT into `a_fmt_avbnone.img`, the format
+caiman's ABL accepted at Gate 0. Boot it RAM-only: `fastboot boot a_fmt_avbnone.img`.

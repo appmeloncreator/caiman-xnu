@@ -1,0 +1,8 @@
+*.o
+shim/shim.elf
+shim/Image
+*.img
+out/
+payload.bin
+keys/
+__pycache__/

@@ -1,0 +1,107 @@
+name: caiman-xnu
+# Build XNU (xnu-8796 / iOS 16) for the Pixel 9 Pro (caiman, Tensor G4 / zumapro)
+# and pack it into the RAM-only boot image format caiman's ABL accepts
+# (MZ/flags 0xa Image header + unsigned AVB footer; Gate 0, 2026-11-13).
+# Based on plusminusios/hakios-komodo's komodo-xnu.yml (same SoC). The kernel
+# keeps the TEGU MACHINE_CONFIG slot, as komodo does.
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_config:
+        description: RELEASE / DEVELOPMENT / DEBUG
+        default: DEVELOPMENT
+      keep_going:
+        description: make -k (collect all compile errors in one run)
+        default: "false"
+  push:
+    paths: ["xnu/patches/**", ".github/workflows/xnu.yml"]
+
+concurrency:
+  group: caiman-xnu-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+  DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+  MACOS_VERSION: "13.5"
+  KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
+  MACHINE_CONFIG: TEGU
+
+jobs:
+  build:
+    runs-on: macos-14          # Xcode 15.x: iig matches the xnu-8796 IORPC ABI
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch build script + patch series
+        run: |
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
+          git -C dxb checkout -q FETCH_HEAD
+          cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
+          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
+          ls dxb/patches | wc -l; ls dxb/patches | tail -12
+
+      - name: Deps
+        run: |
+          brew install jq gum bash cmake ninja
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcrun --find iig
+
+      - name: Build
+        working-directory: dxb
+        env:
+          MAKEFLAGS: ${{ inputs.keep_going == 'true' && '-k' || '' }}
+        run: bash build.sh
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p out
+          cp -R dxb/fakeroot/System/Library/Kernels/. out/ 2>/dev/null || true
+          ls -la out
+          (cd out && shasum -a 256 kernel.* > SHA256SUMS) || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: caiman-xnu-kernel
+          path: out/
+          if-no-files-found: warn
+
+  bootimg:
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: caiman-xnu-kernel
+          path: k
+      - name: Cross toolchain
+        run: sudo apt-get update -q && sudo apt-get install -y -q gcc-aarch64-linux-gnu
+      - name: Shim + payload -> caiman boot image
+        run: |
+          K=$(ls k/kernel.development.* k/kernel.release.* 2>/dev/null | head -1)
+          echo "kernel: $K"; test -n "$K"
+          python3 -I mkadt_caiman.py caiman-hi.adt --highmem
+          python3 -I mkpayload.py "$K" caiman-hi.adt payload.bin \
+            --phys 0x880000000 --mem 0x380000000 \
+            --cmdline="debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress wdt=-1"
+          make -C shim CROSS=aarch64-linux-gnu- Image
+          python3 -I mkavbvariants.py shim/Image out --payload payload.bin
+          cd out && sha256sum *.img > SHA256SUMS && cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: caiman-xnu-boot
+          path: |
+            out/a_fmt_avbnone.img
+            out/SHA256SUMS
+          if-no-files-found: error

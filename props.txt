@@ -1,0 +1,11 @@
+ro.build.id=ZP11.260918.007
+ro.build.fingerprint=google/caiman_beta/caiman:CANARY/ZP11.260918.007/16484274:user/release-keys
+ro.bootloader=ripcurrentpro-17.0-16268957
+ro.baseband=unknown
+ro.boot.hardware.platform=zumapro
+ro.soc.model=Tensor G4
+ro.boot.flash.locked=0
+ro.boot.verifiedbootstate=orange
+ro.oem_unlock_supported=
+sys.oem_unlock_allowed=
+ro.product.cpu.abi=arm64-v8a
