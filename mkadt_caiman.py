@@ -243,6 +243,21 @@ def build(qemu=False, highmem=False, seed=None):
         ('reg', u64(UFS, UFS_SIZE)),
     ])
 
+    # caiman GPIO keys for bsd/dev/tegu_keys_zuma.c (xnu patch 0097): triples
+    # (tegu_hid_key index 0 power / 1 vol+ / 2 vol-, physical DAT address, pin).
+    # Stock caimito dtbo gpio_keys: KEY_POWER gpa4-0, KEY_VOLUMEDOWN gpa4-1,
+    # KEY_VOLUMEUP gpa6-2, active low. pinctrl_alive 0x154d0000, gpa4 +0x80,
+    # gpa6 +0xa0, DAT = bank + 4 (Linux zumapro_pin_alive).
+    KEYS_ALIVE = 0x154d0000
+    keys = node('tegu-keys', [
+        ph(),
+        ('keys', struct.pack('<9I',
+                             0, KEYS_ALIVE + 0x80 + 4, 0,
+                             1, KEYS_ALIVE + 0xa0 + 4, 2,
+                             2, KEYS_ALIVE + 0x80 + 4, 1)),
+        ('active-low', u32(1)),
+    ])
+
     defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
 
     buttons = node('buttons', [
@@ -264,7 +279,7 @@ def build(qemu=False, highmem=False, seed=None):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs, keys]))
 
 
 if __name__ == '__main__':
