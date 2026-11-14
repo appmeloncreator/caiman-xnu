@@ -150,3 +150,4 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
 - 2026-11-14 crash-summary run (user photo): `SW 5 PR 3 S3 1125x2436 OFF 1`, `CRASH 11 SpringBoard x9 driverkitd x1 s...`,
   `LAST searchd sig 6`, `searchd: (none)`. **SpringBoard crash-loops** (9x) after backboardd drew the logo (5 swaps).
   Its signal and reason are not shown yet (the band showed only the last crash, searchd).
+- 2026-11-14: boot_a/boot_b flashed with CI run 43603082354 (sha256 4c11d0be...): 0099 per-process crash signal + heap-scan exception text.
