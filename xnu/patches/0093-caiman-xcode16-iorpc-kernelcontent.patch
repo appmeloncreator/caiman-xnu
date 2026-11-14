@@ -1,0 +1,39 @@
+Backport IORPC.kernelContent (xnu-10063) so Xcode 16 iig output compiles.
+
+GitHub retired macos-14 (Xcode 15). Xcode 16 iig emits code that reads
+rpc.kernelContent; xnu-8796 lacks the field. Add it (KERNEL only) and set it
+at both IORPC construction sites in IOUserServer.cpp, as xnu-11215 does.
+
+diff -ru a/iokit/IOKit/IORPC.h b/iokit/IOKit/IORPC.h
+--- a/iokit/IOKit/IORPC.h	2026-11-13 19:46:47
++++ b/iokit/IOKit/IORPC.h	2026-11-13 19:46:47
+@@ -224,6 +224,9 @@
+ 	IORPCMessageMach * reply;
+ 	uint32_t           sendSize;
+ 	uint32_t           replySize;
++#ifdef KERNEL
++	IORPCMessage     * kernelContent;   /* backport from xnu-10063: Xcode 16 iig reads it */
++#endif /* KERNEL */
+ };
+ typedef struct IORPC IORPC;
+ 
+diff -ru a/iokit/Kernel/IOUserServer.cpp b/iokit/Kernel/IOUserServer.cpp
+--- a/iokit/Kernel/IOUserServer.cpp	2026-11-13 19:46:47
++++ b/iokit/Kernel/IOUserServer.cpp	2026-11-13 19:46:47
+@@ -3209,7 +3209,7 @@
+ 		msgout = (typeof(msgout))ikm_header(replykmsg);
+ 	}
+ 
+-	IORPC rpc = { .message = msgin, .reply = msgout, .sendSize = msgin->msgh.msgh_size, .replySize = replyAlloc };
++	IORPC rpc = { .message = msgin, .reply = msgout, .sendSize = msgin->msgh.msgh_size, .replySize = replyAlloc, .kernelContent = message };
+ 
+ 	if (object) {
+ 		kern_allocation_name_t prior;
+@@ -3358,6 +3358,7 @@
+ 	rpc.sendSize  = mach->msgh.msgh_size;
+ 	rpc.reply     = (IORPCMessageMach *) (p + inSize);
+ 	rpc.replySize = ((uint32_t) (sizeof(buffer.buffer) - inSize));    // inSize was checked
++	rpc.kernelContent = message;
+ 
+ 	message->objects[0] = 0;
+ 	if ((action = OSDynamicCast(OSAction, object))) {

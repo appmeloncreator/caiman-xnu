@@ -30,7 +30,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-14          # Xcode 15.x: iig matches the xnu-8796 IORPC ABI
+    runs-on: macos-15          # oldest Xcode left is 16.0; patch 0093 adapts xnu-8796 to its iig (macos-14 retired)
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
