@@ -72,6 +72,12 @@ static void diag_probes(void)
         int rc = ufs_cold_init_zuma();
         con_log("UFS COLD INIT RC (0=OK)", (uint64_t)rc, rc ? C_RED : C_GREEN);
         fb_decon_trigger();
+        if (rc == 0) {
+            extern int ufs_read_gpt_zuma(void);
+            int g = ufs_read_gpt_zuma();
+            con_log("UFS GPT RC (0=OK)", (uint64_t)g, g ? C_RED : C_GREEN);
+            fb_decon_trigger();
+        }
     }
 #endif
 }

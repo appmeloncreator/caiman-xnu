@@ -31,7 +31,7 @@ CFLAGS  += -DSHIM_UFSINIT
 endif
 LDFLAGS := -static -T shim.ld -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-N
 
-OBJS := start.o shim.o fb.o fdt.o console.o mmu.o loader.o vectors.o exceptions.o wdt.o ufsinit_zuma.o
+OBJS := start.o shim.o fb.o fdt.o console.o mmu.o loader.o vectors.o exceptions.o wdt.o ufsinit_zuma.o ufsread_zuma.o
 
 # Tools (companions live one dir up).
 MKPAYLOAD   ?= ../mkpayload_komodo.py
