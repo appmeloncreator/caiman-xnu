@@ -1,0 +1,134 @@
+caiman: per-process crash signal and heap-scan exception text on the band
+
+The band showed SpringBoard x9 but only the LAST crash (searchd) reason. Keep
+the last signal per process (shown next to the top crasher) and, from the
+heap scan that 0051/0053 runs for SpringBoard/backboardd on SIGABRT/SIGTRAP,
+the first STR line that looks like the exception text, shown in orange. STR
+lines are kept out of the 10-line log view.
+
+diff --git a/iokit/Kernel/arm/TeguFramebuffer.cpp b/iokit/Kernel/arm/TeguFramebuffer.cpp
+index 49004ec..afb7d0e 100644
+--- a/iokit/Kernel/arm/TeguFramebuffer.cpp
++++ b/iokit/Kernel/arm/TeguFramebuffer.cpp
+@@ -126,6 +126,10 @@ public:
+ 	uint32_t      fOffRequests;   /* RequestPowerChange(0) count */
+ 	char          fCrashName[8][20];  /* per-process crash counters (0098) */
+ 	uint32_t      fCrashCount[8];
++	uint32_t      fCrashSig[8];       /* last signal per process (0099) */
++	char          fScanName[20];      /* process whose heap is being scanned */
++	char          fScanReason[120];   /* exception text found by the heap scan */
++	bool          fScanGot;
+ 	uint32_t      fCrashTotal;
+ 	char          fLastCrash[48];
+ 	char          fLastReason[96];    /* text of the last "CRASH x reason ...: text" */
+@@ -541,6 +545,49 @@ tegu_fmt_s(char *p, const char *s)
+ void
+ AppleCLCD::noteCrash(const char *line)
+ {
++	/* "STR scan of NAME heap" (patch 0051) starts a scan; keep the first STR line
++	 * of that scan that looks like the exception text. */
++	if (line[0] == 'S' && line[1] == 'T' && line[2] == 'R' && line[3] == ' ') {
++		const char *t = line + 4;
++		if (t[0] == 's' && tegu_has(t, "scan of ") && tegu_has(t, " heap")) {
++			const char *nm = t + 8;
++			size_t k = 0;
++			while (nm[k] && nm[k] != ' ' && k < sizeof(fScanName) - 1) {
++				fScanName[k] = nm[k];
++				k++;
++			}
++			fScanName[k] = 0;
++			fScanGot = false;
++			return;
++		}
++		static const char *const keys[] = {
++			"reason:", "Terminating app", "uncaught exception", "Assertion",
++			"NSInvalid", "BSAssert", "FBSDisplay", "failed:", "precondition",
++		};
++		if (!fScanGot && fScanName[0]) {
++			for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
++				if (tegu_has(t, keys[i])) {
++					char *o = fScanReason, *end = fScanReason + sizeof(fScanReason) - 1;
++					for (const char *c = fScanName; *c && o < end; c++) {
++						*o++ = *c;
++					}
++					if (o < end) {
++						*o++ = ':';
++					}
++					if (o < end) {
++						*o++ = ' ';
++					}
++					for (const char *c = t; *c && o < end; c++) {
++						*o++ = *c;
++					}
++					*o = 0;
++					fScanGot = true;
++					break;
++				}
++			}
++		}
++		return;
++	}
+ 	if (line[0] != 'C' || line[1] != 'R' || line[2] != 'A' || line[3] != 'S' ||
+ 	    line[4] != 'H' || line[5] != ' ') {
+ 		return;
+@@ -591,6 +638,19 @@ AppleCLCD::noteCrash(const char *line)
+ 		fCrashCount[slot] = 0;
+ 	}
+ 	fCrashCount[slot]++;
++	{
++		const char *sg = b;
++		while (*sg && !(sg[0] == 's' && sg[1] == 'i' && sg[2] == 'g' && sg[3] == ' ')) {
++			sg++;
++		}
++		if (*sg) {
++			uint32_t v = 0;
++			for (const char *c = sg + 4; *c >= '0' && *c <= '9'; c++) {
++				v = v * 10 + (uint32_t)(*c - '0');
++			}
++			fCrashSig[slot] = v;
++		}
++	}
+ 	/* last crash: "name sig N" */
+ 	const char *sig = b;
+ 	while (*sig && !(sig[0] == 's' && sig[1] == 'i' && sig[2] == 'g' && sig[3] == ' ')) {
+@@ -633,7 +693,8 @@ AppleCLCD::drawStatus(void)
+ 			if (c == '\n') {
+ 				fCur[fCurLen] = 0;
+ 				noteCrash(fCur);
+-				if (fCurLen && !tegu_has(fCur, "trust cache") && !tegu_has(fCur, "shared_region")) {
++				bool strline = fCur[0] == 'S' && fCur[1] == 'T' && fCur[2] == 'R' && fCur[3] == ' ';
++				if (fCurLen && !strline && !tegu_has(fCur, "trust cache") && !tegu_has(fCur, "shared_region")) {
+ 					strlcpy(fLine[fLineHead % 10], fCur, sizeof(fLine[0]));
+ 					fLineHead++;
+ 				}
+@@ -691,6 +752,10 @@ AppleCLCD::drawStatus(void)
+ 		q = tegu_fmt_s(q, fCrashName[best]);
+ 		q = tegu_fmt_s(q, " x");
+ 		q = tegu_fmt_u(q, fCrashCount[best]);
++		if (r == 0 && fCrashSig[best]) {
++			q = tegu_fmt_s(q, " sig ");
++			q = tegu_fmt_u(q, fCrashSig[best]);
++		}
+ 	}
+ 	tegu_draw_text(fPixels, fRowBytes, fWidth, 8, crashY, cl, s1, 0xffffff00u);
+ 	if (fLastCrash[0]) {
+@@ -699,14 +764,15 @@ AppleCLCD::drawStatus(void)
+ 		r = tegu_fmt_s(r, fLastCrash);
+ 		tegu_draw_text(fPixels, fRowBytes, fWidth, 8, crashY + 16 * s1, ll, s1, 0xffffff00u);
+ 	}
+-	if (fLastReason[0]) {
++	const char *why = fScanReason[0] ? fScanReason : fLastReason;
++	if (why[0]) {
+ 		/* up to two lines of 52 characters at scale 3 */
+ 		char l1[56], l2[56];
+-		size_t len = tegu_strlen(fLastReason), cut = len > 52 ? 52 : len;
+-		memcpy(l1, fLastReason, cut);
++		size_t len = tegu_strlen(why), cut = len > 52 ? 52 : len;
++		memcpy(l1, why, cut);
+ 		l1[cut] = 0;
+ 		size_t rest = len > 52 ? (len - 52 > 52 ? 52 : len - 52) : 0;
+-		memcpy(l2, fLastReason + cut, rest);
++		memcpy(l2, why + cut, rest);
+ 		l2[rest] = 0;
+ 		tegu_draw_text(fPixels, fRowBytes, fWidth, 8, reasonY, l1, s2, 0xffff8000u);   /* orange */
+ 		tegu_draw_text(fPixels, fRowBytes, fWidth, 8, reasonY + 16 * s2, l2, s2, 0xffff8000u);
