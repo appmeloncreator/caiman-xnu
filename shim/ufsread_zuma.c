@@ -105,6 +105,12 @@ static uint8_t *ents;			/* base + 0x4000, 16 KiB */
 #define ABL_LO	0xf8800000ull		/* reserved-memory abl@f8800000 (caiman live DT) */
 #define ABL_HI	0xf9800000ull		/* 16 MiB as on bluejay: UNVERIFIED size on caiman */
 
+/* UTRD offset/length units. Run 10: byte units (gs101 PRDT_BYTE_GRAN, as komodo
+ * assumed) -> NOP completes but the response UPIU is not where we read it. Linux
+ * zumapro_ufs_drvs has no PRDT_BYTE_GRAN quirk: standard DWORD units. Try DWORD
+ * first, bytes as fallback. */
+static int g_dword = 1;
+
 enum dir { DIR_NONE = 0, DIR_READ = 1 };	/* no write direction exists */
 enum upiu { UPIU_NOP_OUT = 0x00, UPIU_COMMAND = 0x01 };	/* no QUERY */
 
@@ -135,9 +141,9 @@ static uint32_t submit(enum upiu type, uint8_t lun, const uint8_t *cdb, unsigned
 	t->dw2 = 0x0f;
 	t->ucdba = (uint32_t)upa;
 	t->ucdbau = (uint32_t)(upa >> 32);
-	t->resp = 512u << 16 | 512u;		/* byte-granular (Exynos) */
+	t->resp = g_dword ? ((512u / 4) << 16 | (512u / 4)) : (512u << 16 | 512u);
 	if (len) {
-		t->prdt = 1024u << 16 | 16 * nprd;
+		t->prdt = g_dword ? ((1024u / 4) << 16 | nprd) : (1024u << 16 | 16 * nprd);
 		zero(buf, len);
 		for (unsigned i = 0, off = 0; off < len; i++, off += BLOCK) {
 			uintptr_t pa = (uintptr_t)buf + off;
@@ -213,10 +219,21 @@ int ufs_read_gpt_zuma(void)
 	val("UFS HCS", rd(HCI + 0x30), C_CYAN);
 
 	uint32_t rc = 1;
-	for (int i = 0; i < 10 && rc; i++)
-		rc = submit(UPIU_NOP_OUT, 0, 0, 0, DIR_NONE, 0, 0);
+	for (int g = 0; g < 2 && rc; g++) {
+		g_dword = g == 0;
+		say(g_dword ? "UFS TRY DWORD UNITS" : "UFS TRY BYTE UNITS", C_WHITE);
+		for (int i = 0; i < 3 && rc; i++)
+			rc = submit(UPIU_NOP_OUT, 0, 0, 0, DIR_NONE, 0, 0);
+	}
 	val("UFS NOP OUT RC", rc, rc ? C_RED : C_GREEN);
-	if (rc) return 2;
+	if (rc) {
+		/* where did the device's answer land? first word at byte 512 and 2048 */
+		const uint8_t *b = (const uint8_t *)ucdp;
+		val("UFS UCD+0x200 WORD", be32(b + 0x200), C_YELLOW);
+		val("UFS UCD+0x800 WORD", be32(b + 0x800), C_YELLOW);
+		return 2;
+	}
+	say(g_dword ? "UFS UNITS: DWORD (STANDARD)" : "UFS UNITS: BYTES (EXYNOS)", C_GREEN);
 
 	static const uint8_t tur[6] = { 0x00 };
 	rc = 4;
