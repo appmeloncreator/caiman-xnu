@@ -6,3 +6,7 @@ out/
 payload.bin
 keys/
 __pycache__/
+research/
+out-*/
+k[0-9]*/
+caiman-hi-product.adt
