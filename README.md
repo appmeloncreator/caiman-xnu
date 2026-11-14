@@ -139,3 +139,6 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
 - 2026-11-14: **🍎 MILESTONE: APPLE LOGO ON THE PIXEL 9 PRO.** With 0095 (iPhone X logical size 1125x2436 centred
   on the 1280x2856 panel) backboardd renders and presents the Apple logo, the first iOS-drawn image on caiman.
   The earlier black frame came from iOS being told the panel was 1280x2856, a size no iPhone has.
+- 2026-11-14: after the Apple logo the screen faded in dark steps to black: iOS auto-locked the display
+  (RequestPowerChange 0 -> 0079 fade). Patch 0096 keeps the panel on by default (tegufb_keepon=1) and counts
+  the requests (OFF n on the status line).
