@@ -12,10 +12,20 @@ BLK = 4096
 MAGIC, RAW, FILL = 0xED26FF3A, 0xCAC1, 0xCAC2
 src, dst = sys.argv[1], sys.argv[2]
 
+def dev_size(f):
+    """Size of a macOS disk device: seek(END) returns 0 on /dev/rdiskN."""
+    import fcntl
+    bs = struct.unpack('<I', fcntl.ioctl(f, 0x40046418, bytes(4)))[0]   # DKIOCGETBLOCKSIZE
+    n = struct.unpack('<Q', fcntl.ioctl(f, 0x40086419, bytes(8)))[0]    # DKIOCGETBLOCKCOUNT
+    return bs * n
+
+
 with open(src, 'rb', buffering=0) as f:
     size = f.seek(0, os.SEEK_END)
+    if size == 0 and src.startswith('/dev/'):
+        size = dev_size(f)
     f.seek(0)
-    assert size % BLK == 0, size
+    assert size > 0 and size % BLK == 0, f'bad input size {size}'
     total = size // BLK
     zero = bytes(BLK)
     chunks = 0
