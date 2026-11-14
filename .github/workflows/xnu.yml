@@ -88,14 +88,20 @@ jobs:
       - name: Cross toolchain
         run: sudo apt-get update -q && sudo apt-get install -y -q gcc-aarch64-linux-gnu
       - name: Shim + payload -> caiman boot image
+        env:
+          # Kernel storage test: root on userdata, READ-ONLY (no ufsrw/rootrw: userdata
+          # still holds Android's data). panicreset=0 keeps a panic on screen.
+          CMDLINE: debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress wdt=-1 rd=ufsroot0 panicreset=0
         run: |
           K=$(ls k/kernel.development.* k/kernel.release.* 2>/dev/null | head -1)
           echo "kernel: $K"; test -n "$K"
           python3 -I mkadt_caiman.py caiman-hi.adt --highmem
           python3 -I mkpayload.py "$K" caiman-hi.adt payload.bin \
             --phys 0x880000000 --mem 0x380000000 \
-            --cmdline="debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress wdt=-1"
-          make -C shim CROSS=aarch64-linux-gnu- Image
+            --cmdline="$CMDLINE"
+          # UFSINIT=1: the shim undoes ABL's UFS shutdown and does fDeviceInit before
+          # the jump, leaving UTRLBA in ABL's DMA area for tegu_ufs (patch 0094).
+          make -C shim CROSS=aarch64-linux-gnu- UFSINIT=1 Image
           python3 -I mkavbvariants.py shim/Image out --payload payload.bin
           cd out && sha256sum *.img > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@v4
