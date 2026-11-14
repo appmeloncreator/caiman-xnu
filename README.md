@@ -162,3 +162,5 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
 - 2026-11-14: boot_a/boot_b flashed with the clean boot (local pack sha256 cfb22ae6..., CI kernel run 43615454284):
   0100 tegufb_quiet + tegutime=1794673808 + IORTC published (no 30 s wait), shim QUIET=1, status band and sampler
   off, kprintf spam off. ADT with D22AP /product.
+- 2026-11-14: boot_a/boot_b flashed with the 8-core build (sha256 faa92cf6...; same as the clean boot but cpus=8).
+  Fallback if it hangs: out-clean (cpus=1, sha256 cfb22ae6...).
