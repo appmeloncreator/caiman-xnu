@@ -1,0 +1,179 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 35431d1..a986321 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -115,6 +115,7 @@ bsd/dev/hakios.goodix.c	standard
+ bsd/dev/hakios.tcm.c	standard
+ bsd/dev/hakios.caiman_tcm.c	standard
+ bsd/dev/hakios.buttons.c	standard
++bsd/dev/hakios.caiman_buttons.c	standard
+ bsd/dev/hakios.battery.c	standard
+ bsd/dev/hakios.ufs.c	standard
+ bsd/dev/hakios.ufshc.c	standard
+diff --git a/bsd/dev/hakios.caiman_buttons.c b/bsd/dev/hakios.caiman_buttons.c
+new file mode 100644
+index 0000000..20590d7
+--- /dev/null
++++ b/bsd/dev/hakios.caiman_buttons.c
+@@ -0,0 +1,137 @@
++/*
++ * The buttons of the Pixel 9 Pro (caiman, Tensor G4 / zumapro) -- power, volume up, volume down -- as button
++ * records for /dev/hakios-touch (sys/hakios.input.h), the way hakios.buttons.c gives the POCO X5 Pro's. Only with
++ * boot-arg caiman_buttons=1.
++ *
++ * Unlike the POCO's, all three are plain SoC pins, active low, on the alive pin controller pinctrl@154D0000
++ * (stock caimito device tree; caiman-xnu main's patch 0097, after PixOS's Pixel 6a driver):
++ *   power        gpa4-0   (gpa4 at +0x80: DAT 0x154d0084 bit 0)
++ *   volume down  gpa4-1   (DAT 0x154d0084 bit 1)
++ *   volume up    gpa6-2   (gpa6 at +0xa0: DAT 0x154d00a4 bit 2)
++ * ABL reads the same keys (volume down chooses fastboot) and leaves them inputs.
++ *
++ * THIS DRIVER ONLY READS: only each pin's DAT word, never a configuration register. A thread reads them 60 times a
++ * second; a key has changed when two looks in a row say so, and a key that reads as held before it has ever been
++ * seen released is not believed (hakios.buttons.c's rule). Power is the side button (HAKIOS_BUTTON_LOCK).
++ * Boot-args caiman_buttons_power=PA:BIT, _vup=, _vdown= move a key (PA in hex, as 0x154d0084:0).
++ */
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/hakios.input.h>
++#include <sys/systm.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++struct caiman_key {
++	const char *name;
++	const char *arg;
++	uint32_t record;
++	uint64_t pa;
++	uint32_t bit;
++	volatile uint32_t *dat;
++	bool seen_up, down, last;
++};
++
++static struct caiman_key keys[] = {
++	{ .name = "power", .arg = "caiman_buttons_power", .record = HAKIOS_BUTTON_LOCK, .pa = 0x154d0084ULL, .bit = 0 },
++	{ .name = "volume down", .arg = "caiman_buttons_vdown", .record = HAKIOS_BUTTON_VOLUME_DOWN, .pa = 0x154d0084ULL, .bit = 1 },
++	{ .name = "volume up", .arg = "caiman_buttons_vup", .record = HAKIOS_BUTTON_VOLUME_UP, .pa = 0x154d00a4ULL, .bit = 2 },
++};
++#define NKEYS (sizeof(keys) / sizeof(keys[0]))
++
++/* "0xADDR:BIT" */
++static void
++key_override(struct caiman_key *k)
++{
++	char text[40];
++	const char *p;
++	uint64_t pa = 0;
++	uint32_t bit = 0;
++
++	if (!PE_parse_boot_arg_str(k->arg, text, sizeof(text))) {
++		return;
++	}
++	p = text;
++	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
++		p += 2;
++	}
++	for (; *p && *p != ':'; p++) {
++		int d = (*p >= '0' && *p <= '9') ? *p - '0' : (*p >= 'a' && *p <= 'f') ? *p - 'a' + 10 :
++		    (*p >= 'A' && *p <= 'F') ? *p - 'A' + 10 : -1;
++
++		if (d < 0) {
++			return;
++		}
++		pa = pa << 4 | (uint64_t)d;
++	}
++	if (*p != ':' || p[1] < '0' || p[1] > '9') {
++		return;
++	}
++	bit = (uint32_t)(p[1] - '0');
++	if (p[2] >= '0' && p[2] <= '9') {
++		bit = bit * 10 + (uint32_t)(p[2] - '0');
++	}
++	if (bit < 32 && (pa & 3) == 0 && pa != 0) {
++		k->pa = pa;
++		k->bit = bit;
++	}
++}
++
++static void
++caiman_buttons_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	for (unsigned i = 0; i < NKEYS; i++) {
++		struct caiman_key *k = &keys[i];
++		vm_offset_t page = ml_io_map((vm_offset_t)(k->pa & ~0xfffULL), 0x1000);
++
++		if (page == 0) {
++			printf("caiman-buttons: %s: cannot map %llx\n", k->name, k->pa);
++			continue;
++		}
++		k->dat = (volatile uint32_t *)(page + (k->pa & 0xfff));
++		k->last = ((*k->dat >> k->bit) & 1) == 0;
++		printf("caiman-buttons: %s at %llx bit %u: %s now\n", k->name, k->pa, k->bit, k->last ? "held" : "up");
++	}
++	for (;;) {
++		for (unsigned i = 0; i < NKEYS; i++) {
++			struct caiman_key *k = &keys[i];
++			bool now;
++
++			if (k->dat == NULL) {
++				continue;
++			}
++			now = ((*k->dat >> k->bit) & 1) == 0;   /* active low */
++			if (now == k->last && !now) {
++				k->seen_up = true;              /* released for two looks in a row */
++			}
++			if (now == k->last && now != k->down) {
++				if (k->seen_up) {
++					k->down = now;
++					hakios_touch_post(now ? HAKIOS_BUTTON_DOWN : HAKIOS_BUTTON_UP, k->record, 0, 0);
++				}
++			}
++			k->last = now;
++		}
++		delay_for_interval(1000 / 60, NSEC_PER_MSEC);
++	}
++}
++
++void
++hakios_caiman_buttons_init(void)
++{
++	uint32_t enabled = 0;
++	thread_t thread;
++
++	if (!PE_parse_boot_argn("caiman_buttons", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	for (unsigned i = 0; i < NKEYS; i++) {
++		key_override(&keys[i]);
++	}
++	if (kernel_thread_start(caiman_buttons_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
+diff --git a/bsd/dev/hakios.input.c b/bsd/dev/hakios.input.c
+index 5f2d5f5..69e928e 100644
+--- a/bsd/dev/hakios.input.c
++++ b/bsd/dev/hakios.input.c
+@@ -220,6 +220,7 @@ hakios_input_init(void)
+ 	hakios_tcm_init();       /* boot-arg blazer_touch=1: the Pixel 10 Pro's Synaptics TouchComm touch screen */
+ 	hakios_caiman_tcm_init();  /* boot-arg caiman_touch=1: the Pixel 9 Pro's Synaptics TouchComm touch screen (Tensor G4) */
+ 	hakios_buttons_init();
++	hakios_caiman_buttons_init();
+ 	hakios_battery_init();
+ 	hakios_ufs_init();
+ 	hakios_blazer_ufs_init();
+diff --git a/bsd/sys/hakios.input.h b/bsd/sys/hakios.input.h
+index 9031515..be2f414 100644
+--- a/bsd/sys/hakios.input.h
++++ b/bsd/sys/hakios.input.h
+@@ -44,6 +44,7 @@ void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Go
+ void hakios_tcm_init(void);            /* boot-arg blazer_touch=1: the Pixel 10 Pro's Synaptics TouchComm touch screen */
+ void hakios_caiman_tcm_init(void);     /* boot-arg caiman_touch=1: the Pixel 9 Pro's Synaptics TouchComm touch screen (Tensor G4) */
+ void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
++void hakios_caiman_buttons_init(void);  /* boot-arg caiman_buttons=1: the Pixel 9 Pro's power and volume keys (Tensor G4 pins) */
+ void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void hakios_blazer_ufs_init(void);    /* blazer_ufs=1/2 + blazer_ufs_live=1: Tensor G5 storage probe/takeover */
+ void hakios_caiman_ufs_init(void);    /* caiman_ufs=1/2 + caiman_ufs_live=1: Tensor G4 (Pixel 9 Pro) storage probe/takeover */

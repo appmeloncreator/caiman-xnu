@@ -51,6 +51,11 @@ jobs:
           git -C dxb checkout -q FETCH_HEAD
           cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
           sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
+          # Their kernel configuration is iOS's (CONFIG_FREEZE, the embedded swap limits: !XNU_TARGET_OS_OSX), and
+          # their own build compiles the kernel against the iPhoneOS SDK; darwin-xnu-build's kernel make lines say macosx.
+          sed -i '' 's/SDKROOT=macosx TARGET_CONFIGS=/SDKROOT=iphoneos TARGET_CONFIGS=/g' dxb/build.sh
+          grep -c 'SDKROOT=iphoneos TARGET_CONFIGS=' dxb/build.sh
+          xcrun --sdk iphoneos --show-sdk-path
           ls dxb/patches | wc -l; ls dxb/patches | tail -12
 
       - name: Deps

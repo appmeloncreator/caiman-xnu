@@ -1,0 +1,780 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index f1b5adb..a4026c6 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,7 @@ bsd/dev/hakios.battery.c	standard
+ bsd/dev/hakios.ufs.c	standard
+ bsd/dev/hakios.ufshc.c	standard
+ bsd/dev/hakios.blazer_ufs.c	standard
++bsd/dev/hakios.caiman_ufs.c	standard
+ bsd/dev/hakios.blazer_cpm.c	standard
+ bsd/dev/hakios.net.c		standard
+ bsd/dev/hakios.ipa.c		standard
+diff --git a/bsd/dev/hakios.caiman_ufs.c b/bsd/dev/hakios.caiman_ufs.c
+new file mode 100644
+index 0000000..2178c9e
+--- /dev/null
++++ b/bsd/dev/hakios.caiman_ufs.c
+@@ -0,0 +1,672 @@
++/*
++ * Tensor G4 (caiman, Pixel 9 Pro; zumapro) UFS root storage. The G4 port of hakios.blazer_ufs.c, with the facts
++ * caiman-xnu's main branch proved on this phone (its tegu_ufs patches 0086 and 0094; iOS 16's root mounted
++ * read-write from userdata in run 14, 2026-11-13).
++ *
++ * ABL powers this controller down before starting Linux. The caiman shim (shim/ufsinit_zuma.c, UFSINIT=1) undoes
++ * that: UFS VCC and the reference clock back on, a cold re-init with the zumapro PHY table, link up, fDeviceInit,
++ * and the legacy request list left on a page inside ABL's reserved area (abl@f8800000). This driver only takes
++ * that live host over: one slot, polled, READ(10) and TEST UNIT READY, and WRITE(10) inside the root partition when
++ * asked (caiman_ufs_write=1). It never builds a query, NOP, UNMAP or task-management request.
++ *
++ * G4 specifics, from main:
++ *   - DMA: the host's DMA is fenced to the bootloader's area (S2MPU; with kernel buffers NOP OUT never completed).
++ *     Descriptors and the bounce buffer live on the page the shim left in UTRLBA, mapped normal non-cacheable:
++ *     no cache maintenance there, barriers only.
++ *   - Descriptor encoding: Linux's ufs-exynos runs this host with UFSHCD_QUIRK_PRDT_BYTE_GRAN (UTRD offsets and
++ *     lengths in bytes) and 4 KiB PRDT entries; that is the default (caiman_ufs_exynos=0: the standard DWORD
++ *     encoding, caiman_ufs_prdt=128: 128-byte FMP entries).
++ *   - No IID in the command UPIU (Google's Laguna host wants one; this one does not).
++ *
++ * Boot args:
++ *   caiman_ufs=1        read the state registers only
++ *   caiman_ufs=2        take over the list and publish /dev/ufsroot0 (root: rd=ufsroot0)
++ *   caiman_ufs_live=1   mandatory: the shim brought the link up (UFSINIT=1)
++ *   caiman_ufs_root=    GPT partition name, required for mode 2
++ *   caiman_ufs_base=    host PA (default 0x13200000, caiman's device tree)
++ *   caiman_ufs_lun=     logical unit (default 0)
++ *   caiman_ufs_write=1  WRITE(10) inside the root partition (main's ufsrw=1)
++ */
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <mach/vm_param.h>
++#include <miscfs/devfs/devfs.h>
++#include <pexpert/pexpert.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/hakios.caiman_ufs.h>
++#include <sys/proc.h>
++#include <sys/systm.h>
++#include <sys/uio.h>
++#include <vm/vm_kern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++
++#define UFS_CAP             0x00
++#define UFS_VER             0x08
++#define UFS_IS              0x20
++#define UFS_IE              0x24
++#define UFS_HCS             0x30
++#define UFS_HCE             0x34
++/* 0x38..0x48 are clear-on-read UIC error registers: deliberately absent. */
++#define UFS_UTRLBA          0x50
++#define UFS_UTRLBAU         0x54
++#define UFS_UTRLDBR         0x58
++#define UFS_UTRLCLR         0x5c
++#define UFS_UTRLRSR         0x60
++
++#define HCS_DP              (1u << 0)
++#define HCS_UTRLRDY         (1u << 1)
++#define UTRD_CT_UFS         (1u << 28)
++#define UTRD_DD_OUT         (1u << 25)
++#define UTRD_DD_IN          (2u << 25)
++#define UTRD_DD_NONE        (0u << 25)
++#define OCS_INVALID         0x0f
++#define UPIU_COMMAND        0x01
++#define UPIU_RESPONSE       0x21
++#define UPIU_FLAG_WRITE     0x20
++#define UPIU_FLAG_READ      0x40
++
++#define UFS_BLOCK           4096u
++#define BOUNCE_SIZE         (1u << 20)
++#define PRDT_CHUNK_STD      (256u << 10)
++#define PRDT_CHUNK_EXYNOS   4096u
++#define PRDT_MAX            (BOUNCE_SIZE / PRDT_CHUNK_EXYNOS)
++#define PRDT_STRIDE_MAX     128u
++#define DMA_UTRL            0x0000
++#define DMA_UCD             0x1000
++#define DMA_BOUNCE          0x10000     /* after UCD 0x1000 + 1 KiB + 256 entries of up to 128 bytes */
++#define DMA_SIZE            (DMA_BOUNCE + BOUNCE_SIZE)
++#define ABL_AREA_START      0xf8800000ULL
++#define ABL_AREA_END        0xf9800000ULL
++#define UFS_TIMEOUT_SECS    5
++
++struct utrd {
++	uint32_t dw0, dw1, dw2, dw3;
++	uint32_t ucdba, ucdbau;
++	uint32_t resp;
++	uint32_t prdt;
++};
++
++struct ucd {
++	uint8_t cmd[512];
++	uint8_t resp[512];
++	uint8_t prdt[PRDT_MAX * PRDT_STRIDE_MAX];
++};
++
++static struct {
++	vm_offset_t regs;
++	vm_offset_t dma;
++	uint64_t dma_pa;
++	uint64_t hc_pa;
++	uint32_t mode;
++	bool exynos;
++	uint32_t prdt_stride;
++	bool writable;
++	uint8_t lun;
++	uint8_t tag;
++	uint64_t first_block, nblocks;
++	uint32_t secsize;
++	int bmajor, cmajor;
++	dev_t bdev;
++	bool ready;
++	bool attached;
++} ufs = { .bmajor = -1, .cmajor = -1 };
++
++static LCK_GRP_DECLARE(caiman_ufs_grp, "hakios-caiman-ufs");
++static LCK_MTX_DECLARE(caiman_ufs_lock, &caiman_ufs_grp);
++
++static inline uint32_t
++ufs_read(uint32_t off)
++{
++	return *(volatile uint32_t *)(ufs.regs + off);
++}
++
++static inline void
++ufs_write(uint32_t off, uint32_t value)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(ufs.regs + off) = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* The DMA area is mapped non-cacheable: ordering only. */
++static inline void
++ufs_barrier(void)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++/* One SCSI command: TEST UNIT READY, READ(10), or WRITE(10) when writable. Data goes through the bounce buffer. */
++static int
++ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len)
++{
++	struct utrd *utrd = (struct utrd *)(ufs.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(ufs.dma + DMA_UCD);
++	const uint64_t ucd_pa = ufs.dma_pa + DMA_UCD;
++	const uint64_t bounce_pa = ufs.dma_pa + DMA_BOUNCE;
++	const uint64_t list = ufs.dma_pa + DMA_UTRL;
++	const bool write = cdb[0] == 0x2a;
++	const uint32_t chunk_max = ufs.exynos ? PRDT_CHUNK_EXYNOS : PRDT_CHUNK_STD;
++	const uint32_t stride = ufs.exynos ? ufs.prdt_stride : 16u;
++	uint64_t deadline;
++	uint32_t ocs;
++
++	if (cdb_len != 6 && cdb_len != 10) {
++		return EINVAL;
++	}
++	if (len > BOUNCE_SIZE || (cdb[0] != 0x00 && cdb[0] != 0x28 && !(write && ufs.writable))) {
++		return EPERM;
++	}
++	if (cdb[0] == 0x00 && len != 0) {
++		return EPERM;
++	}
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, 1024 + PRDT_MAX * stride);
++	ucd->cmd[0] = UPIU_COMMAND;
++	ucd->cmd[1] = len == 0 ? 0 : write ? UPIU_FLAG_WRITE : UPIU_FLAG_READ;
++	ucd->cmd[2] = ufs.lun;
++	ucd->cmd[3] = ++ufs.tag;
++	ucd->cmd[12] = (uint8_t)(len >> 24);
++	ucd->cmd[13] = (uint8_t)(len >> 16);
++	ucd->cmd[14] = (uint8_t)(len >> 8);
++	ucd->cmd[15] = (uint8_t)len;
++	memcpy(&ucd->cmd[16], cdb, cdb_len);
++
++	utrd->dw0 = UTRD_CT_UFS | (len == 0 ? UTRD_DD_NONE : write ? UTRD_DD_OUT : UTRD_DD_IN);
++	utrd->dw2 = OCS_INVALID;
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	/* response UPIU at 512, 512 bytes long; PRDT at 1024 (bytes on Exynos, DWORDs otherwise) */
++	utrd->resp = ufs.exynos ? (512u << 16 | 512u) : ((512u / 4) << 16 | (512u / 4));
++	if (len != 0) {
++		uint32_t n = 0;
++
++		for (uint32_t done = 0; done < len; done += chunk_max, n++) {
++			uint32_t chunk = len - done < chunk_max ? len - done : chunk_max;
++			uint32_t *e = (uint32_t *)(void *)(ucd->prdt + n * stride);
++
++			e[0] = (uint32_t)(bounce_pa + done);
++			e[1] = (uint32_t)((bounce_pa + done) >> 32);
++			e[2] = 0;
++			e[3] = chunk - 1;
++		}
++		utrd->prdt = ufs.exynos ? (1024u << 16 | (n * stride)) : ((1024u / 4) << 16 | n);
++	}
++	ufs_barrier();
++
++	/* Never ring unless our list is still the one in the host. */
++	if (ufs_read(UFS_UTRLBA) != (uint32_t)list ||
++	    ufs_read(UFS_UTRLBAU) != (uint32_t)(list >> 32) ||
++	    (ufs_read(UFS_UTRLRSR) & 1) == 0 || ufs_read(UFS_UTRLDBR) != 0) {
++		return EBUSY;
++	}
++	ufs_write(UFS_UTRLDBR, 1);
++	clock_interval_to_deadline(UFS_TIMEOUT_SECS, NSEC_PER_SEC, &deadline);
++	while ((ufs_read(UFS_UTRLDBR) & 1) != 0) {
++		if (mach_absolute_time() > deadline) {
++			ufs_write(UFS_UTRLCLR, ~1u);       /* clear only this driver's slot */
++			printf("caiman-ufs: SCSI 0x%02x timed out\n", cdb[0]);
++			return ETIMEDOUT;
++		}
++		delay(10);
++	}
++	ufs_barrier();
++	ocs = utrd->dw2 & 0xff;
++	if (ocs != 0 || ucd->resp[0] != UPIU_RESPONSE || ucd->resp[3] != ufs.tag ||
++	    ucd->resp[6] != 0 || (ucd->resp[7] != 0 && !(cdb[0] == 0x00 && ucd->resp[7] == 0x02))) {
++		printf("caiman-ufs: SCSI 0x%02x failed: OCS %x UPIU %02x response %02x status %02x\n",
++		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++ufs_rw_blocks(uint8_t op, uint64_t lba, uint32_t count)
++{
++	uint8_t cdb[10] = {
++		op, 0,
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++
++	if (lba > UINT32_MAX || count == 0 || count > BOUNCE_SIZE / UFS_BLOCK) {
++		return EINVAL;
++	}
++	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK);
++}
++
++static int
++ufs_find_partition(const char *want)
++{
++	const uint8_t *bytes = (const uint8_t *)(ufs.dma + DMA_BOUNCE);
++	uint64_t entry_lba;
++	uint32_t count, entry_size;
++	int error = ufs_rw_blocks(0x28, 1, 1);
++
++	if (error != 0) {
++		return error;
++	}
++	if (memcmp(bytes, "EFI PART", 8) != 0) {
++		printf("caiman-ufs: LUN %u has no GPT header\n", ufs.lun);
++		return ENXIO;
++	}
++	memcpy(&entry_lba, bytes + 72, sizeof(entry_lba));
++	memcpy(&count, bytes + 80, sizeof(count));
++	memcpy(&entry_size, bytes + 84, sizeof(entry_size));
++	if (entry_lba == 0 || entry_size != 128 || count == 0 ||
++	    count > BOUNCE_SIZE / entry_size || entry_lba > UINT32_MAX) {
++		printf("caiman-ufs: unsupported GPT table at %llu, %u entries of %u\n", entry_lba, count, entry_size);
++		return ENXIO;
++	}
++	error = ufs_rw_blocks(0x28, entry_lba, (count * entry_size + UFS_BLOCK - 1) / UFS_BLOCK);
++	if (error != 0) {
++		return error;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		const uint8_t *entry = bytes + i * entry_size;
++		char name[37];
++		unsigned c;
++		uint64_t first, last;
++
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(entry[56 + 2 * c] | entry[57 + 2 * c] << 8);
++
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (strcmp(name, want) != 0) {
++			continue;
++		}
++		memcpy(&first, entry + 32, sizeof(first));
++		memcpy(&last, entry + 40, sizeof(last));
++		if (last < first || last - first + 1 > UINT64_MAX / UFS_BLOCK) {
++			return ENXIO;
++		}
++		ufs.first_block = first;
++		ufs.nblocks = last - first + 1;
++		return 0;
++	}
++	printf("caiman-ufs: no GPT partition named \"%s\"\n", want);
++	return ENOENT;
++}
++
++/* The DMA area: the page the shim left in UTRLBA, inside ABL's reserved area (main 0094). */
++static int
++ufs_map_dma(void)
++{
++	const uint64_t pa = (((uint64_t)ufs_read(UFS_UTRLBAU) << 32) | ufs_read(UFS_UTRLBA)) & ~0xfffULL;
++
++	if (pa < ABL_AREA_START || pa + DMA_SIZE > ABL_AREA_END) {
++		printf("caiman-ufs: UTRLBA %llx is not inside abl@f8800000; was the shim built with UFSINIT=1?\n", pa);
++		return ENXIO;
++	}
++	ufs.dma = ml_io_map_wcomb((vm_offset_t)pa, DMA_SIZE);
++	if (ufs.dma == 0) {
++		return ENOMEM;
++	}
++	ufs.dma_pa = pa;
++	bzero((void *)ufs.dma, DMA_SIZE);
++	return 0;
++}
++
++static int
++ufs_take_over(void)
++{
++	const uint64_t list = ufs.dma_pa + DMA_UTRL;
++	const uint32_t hce = ufs_read(UFS_HCE), hcs = ufs_read(UFS_HCS);
++
++	if ((hce & 1) == 0 || (hcs & (HCS_DP | HCS_UTRLRDY)) != (HCS_DP | HCS_UTRLRDY)) {
++		printf("caiman-ufs: live host not ready (HCE %08x HCS %08x)\n", hce, hcs);
++		return ENXIO;
++	}
++	if (ufs_read(UFS_UTRLDBR) != 0) {
++		printf("caiman-ufs: request outstanding from the shim\n");
++		return EBUSY;
++	}
++	ufs_write(UFS_IE, 0);                   /* polled completion only */
++	ufs_write(UFS_UTRLRSR, 0);
++	ufs_write(UFS_UTRLBA, (uint32_t)list);
++	ufs_write(UFS_UTRLBAU, (uint32_t)(list >> 32));
++	ufs_write(UFS_UTRLRSR, 1);
++	if (ufs_read(UFS_UTRLBA) != (uint32_t)list || ufs_read(UFS_UTRLBAU) != (uint32_t)(list >> 32) ||
++	    (ufs_read(UFS_UTRLRSR) & 1) == 0) {
++		printf("caiman-ufs: host did not take the request list\n");
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++ufs_open(__unused dev_t dev, int flags, __unused int devtype, __unused proc_t p)
++{
++	if (!ufs.ready) {
++		return ENXIO;
++	}
++	return (flags & FWRITE) && !ufs.writable ? EROFS : 0;
++}
++
++static int
++ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
++{
++	return 0;
++}
++
++static void
++ufs_strategy(buf_t bp)
++{
++	const uint64_t part_bytes = ufs.nblocks * UFS_BLOCK;
++	const uint64_t off = (uint64_t)buf_blkno(bp) * ufs.secsize;
++	const bool read = (buf_flags(bp) & B_READ) != 0;
++	uint32_t count = buf_count(bp), done = 0;
++	uint8_t *data = (uint8_t *)buf_dataptr(bp);
++	uint8_t *bounce = (uint8_t *)(ufs.dma + DMA_BOUNCE);
++	int error = 0;
++
++	buf_setresid(bp, count);
++	if (!ufs.ready) {
++		error = ENXIO;
++	} else if (!read && !ufs.writable) {
++		error = EROFS;
++	} else if (off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++	}
++	if (error != 0 || count == 0) {
++		if (error != 0) {
++			buf_seterror(bp, error);
++		}
++		buf_biodone(bp);
++		return;
++	}
++
++	lck_mtx_lock(&caiman_ufs_lock);
++	while (done < count) {
++		const uint64_t pos = off + done;
++		const uint64_t lba = pos / UFS_BLOCK;
++		const uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want = count - done;
++		uint32_t blocks;
++
++		if (want > BOUNCE_SIZE - skip) {
++			want = BOUNCE_SIZE - skip;
++		}
++		blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		if (read) {
++			error = ufs_rw_blocks(0x28, ufs.first_block + lba, blocks);
++			if (error == 0) {
++				memcpy(data + done, bounce + skip, want);
++			}
++		} else {
++			/* A partial first or last block is read, merged and written whole. */
++			if (skip != 0 || (want % UFS_BLOCK) != 0) {
++				error = ufs_rw_blocks(0x28, ufs.first_block + lba, blocks);
++			}
++			if (error == 0) {
++				memcpy(bounce + skip, data + done, want);
++				ufs_barrier();
++				error = ufs_rw_blocks(0x2a, ufs.first_block + lba, blocks);
++			}
++		}
++		if (error != 0) {
++			break;
++		}
++		done += want;
++	}
++	lck_mtx_unlock(&caiman_ufs_lock);
++	buf_setresid(bp, count - done);
++	if (error != 0) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++ufs_ioctl_common(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused proc_t p, int is_char)
++{
++	uint32_t *word = (uint32_t *)data;
++	uint64_t *quad = (uint64_t *)data;
++
++	if (!ufs.ready) {
++		return ENXIO;
++	}
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*word = ufs.secsize;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char || *word < DEV_BSIZE || *word > UFS_BLOCK || (*word & (*word - 1)) != 0) {
++			return EINVAL;
++		}
++		ufs.secsize = *word;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*word = UFS_BLOCK;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*quad = ufs.nblocks * UFS_BLOCK / ufs.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*word = ufs.writable ? 1 : 0;
++		return 0;
++	case DKIOCISSOLIDSTATE:
++		*word = 1;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*quad = BOUNCE_SIZE / ufs.secsize;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*quad = ufs.writable ? BOUNCE_SIZE / ufs.secsize : 0;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++		return 0;                       /* every write is complete when its request is */
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++ufs_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, proc_t p)
++{
++	return ufs_ioctl_common(dev, cmd, data, flag, p, 0);
++}
++
++static int
++ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, proc_t p)
++{
++	return ufs_ioctl_common(dev, cmd, data, flag, p, 1);
++}
++
++static int
++ufs_psize(__unused dev_t dev)
++{
++	return ufs.ready ? (int)MIN(ufs.nblocks * UFS_BLOCK / ufs.secsize, (uint64_t)INT_MAX) : -1;
++}
++
++static int
++ufs_cread(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)ufs.secsize);
++}
++
++static int
++ufs_cwrite(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	if (!ufs.writable) {
++		return EROFS;
++	}
++	return physio(ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)ufs.secsize);
++}
++
++static const struct bdevsw ufs_bdevsw = {
++	.d_open = ufs_open, .d_close = ufs_close, .d_strategy = ufs_strategy,
++	.d_ioctl = ufs_bioctl, .d_dump = eno_dump, .d_psize = ufs_psize, .d_type = D_DISK,
++};
++
++static const struct cdevsw ufs_cdevsw = {
++	.d_open = ufs_open, .d_close = ufs_close, .d_read = ufs_cread, .d_write = ufs_cwrite,
++	.d_ioctl = ufs_cioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_ttys = NULL,
++	.d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc, .d_type = D_DISK,
++};
++
++static int
++ufs_attach(const char *want)
++{
++	int error;
++
++	if (ufs.ready) {
++		return 0;
++	}
++	if (ufs.attached) {
++		return ENXIO;
++	}
++	ufs.attached = true;                    /* do not retry a half-taken host */
++	ufs.secsize = DEV_BSIZE;
++	lck_mtx_lock(&caiman_ufs_lock);
++	error = ufs_map_dma();
++	if (error == 0) {
++		error = ufs_take_over();
++	}
++	if (error == 0) {
++		static const uint8_t tur[6] = { 0 };
++
++		/* The shim's fDeviceInit can leave a unit attention pending. */
++		for (unsigned i = 0; i < 3 && (error = ufs_scsi(tur, sizeof(tur), 0)) != 0; i++) {
++		}
++	}
++	if (error == 0) {
++		error = ufs_find_partition(want);
++	}
++	lck_mtx_unlock(&caiman_ufs_lock);
++	if (error != 0) {
++		return error;
++	}
++
++	ufs.bmajor = bdevsw_add(-1, &ufs_bdevsw);
++	if (ufs.bmajor < 0) {
++		return ENXIO;
++	}
++	ufs.cmajor = cdevsw_add_with_bdev(-1, &ufs_cdevsw, ufs.bmajor);
++	if (ufs.cmajor < 0) {
++		return ENXIO;
++	}
++	ufs.bdev = makedev(ufs.bmajor, 0);
++	if (devfs_make_node(ufs.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "ufsroot0") == NULL ||
++	    devfs_make_node(makedev(ufs.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rufsroot0") == NULL) {
++		return ENXIO;
++	}
++	ufs.ready = true;
++	printf("caiman-ufs: \"%s\" on LUN %u: first block %llx, %llu MiB, %s, %s descriptors, DMA at %llx\n",
++	    want, ufs.lun, ufs.first_block, ufs.nblocks * UFS_BLOCK >> 20, ufs.writable ? "read-write" : "read only",
++	    ufs.exynos ? "Exynos" : "standard", ufs.dma_pa);
++	return 0;
++}
++
++void
++hakios_caiman_ufs_init(void)
++{
++	uint32_t live = 0, lun = 0, exynos = 1, prdt = 16, write = 0;
++	char root[64];
++
++	if (ufs.regs != 0 || !PE_parse_boot_argn("caiman_ufs", &ufs.mode, sizeof(ufs.mode)) || ufs.mode == 0) {
++		return;
++	}
++	if (!PE_parse_boot_argn("caiman_ufs_live", &live, sizeof(live)) || live != 1) {
++		printf("caiman-ufs: requested but the shim did not bring the link up (caiman_ufs_live=1 absent)\n");
++		return;
++	}
++	ufs.hc_pa = 0x13200000ULL;
++	PE_parse_boot_argn("caiman_ufs_base", &ufs.hc_pa, sizeof(ufs.hc_pa));
++	PE_parse_boot_argn("caiman_ufs_lun", &lun, sizeof(lun));
++	PE_parse_boot_argn("caiman_ufs_exynos", &exynos, sizeof(exynos));
++	PE_parse_boot_argn("caiman_ufs_prdt", &prdt, sizeof(prdt));
++	PE_parse_boot_argn("caiman_ufs_write", &write, sizeof(write));
++	if (ufs.hc_pa == 0 || (ufs.hc_pa & PAGE_MASK) != 0 || lun >= 8 || (ufs.mode != 1 && ufs.mode != 2)) {
++		printf("caiman-ufs: bad arguments (base %llx, lun %u, mode %u)\n", ufs.hc_pa, lun, ufs.mode);
++		return;
++	}
++	ufs.lun = (uint8_t)lun;
++	ufs.exynos = exynos != 0;
++	ufs.prdt_stride = prdt == 128 ? 128u : 16u;
++	ufs.writable = write == 1;
++	root[0] = 0;
++	PE_parse_boot_arg_str("caiman_ufs_root", root, sizeof(root));
++	if (ufs.mode == 2 && root[0] == 0) {
++		printf("caiman-ufs: mode 2 requires caiman_ufs_root=NAME; no partition is exposed\n");
++		return;
++	}
++	ufs.regs = ml_io_map((vm_offset_t)ufs.hc_pa, 0x1000);
++	if (ufs.regs == 0) {
++		printf("caiman-ufs: cannot map host at %llx\n", ufs.hc_pa);
++		return;
++	}
++	printf("caiman-ufs: CAP %08x VER %08x HCE %08x HCS %08x IE %08x list %08x:%08x run %08x doorbell %08x\n",
++	    ufs_read(UFS_CAP), ufs_read(UFS_VER), ufs_read(UFS_HCE), ufs_read(UFS_HCS), ufs_read(UFS_IE),
++	    ufs_read(UFS_UTRLBAU), ufs_read(UFS_UTRLBA), ufs_read(UFS_UTRLRSR), ufs_read(UFS_UTRLDBR));
++	if (ufs.mode == 1) {
++		printf("caiman-ufs: state probe only; no host register was written\n");
++		return;
++	}
++	{
++		int error = ufs_attach(root);
++
++		if (error != 0) {
++			printf("caiman-ufs: no root device (%d)\n", error);
++		}
++	}
++}
++
++int
++hakios_caiman_ufs_rootdev(dev_t *dev)
++{
++	char root[64];
++	uint32_t mode = 0;
++
++	if (dev == NULL) {
++		return EINVAL;
++	}
++	if (!PE_parse_boot_argn("caiman_ufs", &mode, sizeof(mode)) || mode == 0) {
++		return ENODEV;                  /* not this phone: the caller tries the next driver */
++	}
++	if (!ufs.ready) {
++		/* IOFindBSDRoot may reach us before bsd_init's driver init. */
++		if (ufs.regs == 0) {
++			hakios_caiman_ufs_init();
++		}
++		if (!ufs.ready) {
++			if (ufs.mode != 2 || ufs.regs == 0) {
++				return ENXIO;
++			}
++			root[0] = 0;
++			PE_parse_boot_arg_str("caiman_ufs_root", root, sizeof(root));
++			if (root[0] == 0) {
++				return ENXIO;
++			}
++			{
++				int error = ufs_attach(root);
++
++				if (error != 0) {
++					return error;
++				}
++			}
++		}
++	}
++	*dev = ufs.bdev;
++	return 0;
++}
++
++bool
++hakios_caiman_ufs_dev(dev_t dev)
++{
++	return ufs.ready && ((ufs.bmajor >= 0 && major(dev) == ufs.bmajor) ||
++	       (ufs.cmajor >= 0 && major(dev) == ufs.cmajor));
++}
+diff --git a/bsd/dev/hakios.input.c b/bsd/dev/hakios.input.c
+index 74f6fb5..962481d 100644
+--- a/bsd/dev/hakios.input.c
++++ b/bsd/dev/hakios.input.c
+@@ -222,6 +222,7 @@ hakios_input_init(void)
+ 	hakios_battery_init();
+ 	hakios_ufs_init();
+ 	hakios_blazer_ufs_init();
++	hakios_caiman_ufs_init();
+ 	hakios_blazer_cpm_init();
+ 	hakios_net_init();
+ 	hakios_adreno_init();
+diff --git a/bsd/sys/hakios.caiman_ufs.h b/bsd/sys/hakios.caiman_ufs.h
+new file mode 100644
+index 0000000..5d08e18
+--- /dev/null
++++ b/bsd/sys/hakios.caiman_ufs.h
+@@ -0,0 +1,15 @@
++/*
++ * Tensor G4 (caiman, Pixel 9 Pro) UFS root storage (bsd/dev/hakios.caiman_ufs.c).
++ */
++#ifndef _SYS_HAKIOS_CAIMAN_UFS_H_
++#define _SYS_HAKIOS_CAIMAN_UFS_H_
++
++#include <stdbool.h>
++#include <sys/types.h>
++
++void hakios_caiman_ufs_init(void);
++/* ENODEV when caiman_ufs is not on the command line (not this phone): try the next driver. */
++int hakios_caiman_ufs_rootdev(dev_t *dev);
++bool hakios_caiman_ufs_dev(dev_t dev);
++
++#endif /* _SYS_HAKIOS_CAIMAN_UFS_H_ */
+diff --git a/bsd/sys/hakios.input.h b/bsd/sys/hakios.input.h
+index c535202..b624b43 100644
+--- a/bsd/sys/hakios.input.h
++++ b/bsd/sys/hakios.input.h
+@@ -45,6 +45,7 @@ void hakios_tcm_init(void);            /* boot-arg blazer_touch=1: the Pixel 10
+ void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
+ void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void hakios_blazer_ufs_init(void);    /* blazer_ufs=1/2 + blazer_ufs_live=1: Tensor G5 storage probe/takeover */
++void hakios_caiman_ufs_init(void);    /* caiman_ufs=1/2 + caiman_ufs_live=1: Tensor G4 (Pixel 9 Pro) storage probe/takeover */
+ void hakios_blazer_cpm_init(void);    /* blazer_cpm=1, writes only with blazer_cpm_tx=1: Tensor CPM queue */
+ void hakios_ufs_report(const char *when); /* where reading the storage has spent its time so far */
+ bool hakios_ufs_dev(dev_t dev);           /* one of the storage's devices */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index dcc9085..d76b481 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -51,6 +51,7 @@ extern "C" {
+ #include <uuid/uuid.h>
+ #include <sys/vnode_internal.h>
+ #include <sys/mount.h>
++#include <sys/errno.h>
+ #include <corecrypto/ccsha2.h>
+ 
+ // how long to wait for matching root device, secs
+@@ -62,6 +63,7 @@ extern "C" {
+ 
+ extern dev_t mdevadd(int devid, uint64_t base, unsigned int size, int phys);
+ extern "C" int hakios_blazer_ufs_rootdev(dev_t *dev);
++extern "C" int hakios_caiman_ufs_rootdev(dev_t *dev);
+ extern dev_t mdevlookup(int devid);
+ extern void mdevremoveall(void);
+ extern int mdevgetrange(int devid, uint64_t *base, uint64_t *size);
+@@ -831,10 +833,14 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 	/* Tensor G5's read-only, first-stage-live UFS root. An explicit request
+ 	 * fails closed rather than silently mounting a different partition. */
+ 	if (strcmp(rdBootVar, "ufsroot0") == 0) {
+-		int error = hakios_blazer_ufs_rootdev(root);
++		/* caiman port: Tensor G4 (Pixel 9 Pro) when caiman_ufs is given, else Tensor G5. */
++		int error = hakios_caiman_ufs_rootdev(root);
+ 
++		if (error == ENODEV) {
++			error = hakios_blazer_ufs_rootdev(root);
++		}
+ 		if (error != 0) {
+-			IOLog("IOFindBSDRoot: blazer UFS root unavailable: %d\n", error);
++			IOLog("IOFindBSDRoot: UFS root unavailable: %d\n", error);
+ 			return kIOReturnError;
+ 		}
+ 		strlcpy(rootName, "ufsroot0", rootNameSize);
+@@ -1132,6 +1138,7 @@ IOBSDGetPlatformUUID( uuid_t uuid, mach_timespec_t timeout )
+ #include <sys/fcntl.h>
+ #include <sys/fsctl.h>
+ #include <sys/mount.h>
++#include <sys/errno.h>
+ #include <IOKit/IOPolledInterface.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ 

@@ -1,0 +1,353 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index a4026c6..35431d1 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@ bsd/dev/hakios.input.c		standard
+ bsd/dev/hakios.virtio_input.c	standard
+ bsd/dev/hakios.goodix.c	standard
+ bsd/dev/hakios.tcm.c	standard
++bsd/dev/hakios.caiman_tcm.c	standard
+ bsd/dev/hakios.buttons.c	standard
+ bsd/dev/hakios.battery.c	standard
+ bsd/dev/hakios.ufs.c	standard
+diff --git a/bsd/dev/hakios.caiman_tcm.c b/bsd/dev/hakios.caiman_tcm.c
+new file mode 100644
+index 0000000..f10bda2
+--- /dev/null
++++ b/bsd/dev/hakios.caiman_tcm.c
+@@ -0,0 +1,311 @@
++/*
++ * The touch screen of the Pixel 9 Pro (caiman, Tensor G4 / zumapro): a Synaptics S3908 TouchComm controller
++ * ("touchscreen@0", compatible "synaptics,tcm-spi"), the same protocol as the Pixel 10 Pro's. This file is the G4
++ * bus under hakios.tcm.c's protocol core (identify, report configuration, touch reports -> /dev/hakios-touch),
++ * which is used unchanged through struct hakios_tcm_bus. Only with boot-arg caiman_touch=1.
++ *
++ * Facts, from Google's device tree (kernel/devices/google/caimito, dts/zuma-caimito-common-touch.dtsi and the
++ * zumapro base tree that caiman-xnu carries as shim/komodo-base.dtb):
++ *   SPI     spi_20 = spi@111D0000, compatible "samsung,exynos-spi" (the s3c64xx register set), 64-byte FIFOs, USI
++ *           shared with hsi2c_17; its USI mode register is sysreg_hsi0 (0x11020000) + 0x101c. Chip on CS 0, mode 0,
++ *           10 MHz. No clock framework here: the driver uses the clock the boot loader left running and only
++ *           programs framing (caiman_touch_usi=1 also puts the USI in SPI mode and out of reset).
++ *   ATTN    TS1_INT_L = GPN0[0] of pinctrl_1 (pinctrl@15060000, the alive domain), active low; Exynos banks are
++ *           0x20 apart (CON +0, DAT +4), gpn0 the first: the line is bit 0 of 0x15060004.
++ *   RESET   TS1_RESET_L = GPP1[1] of pinctrl_11 (pinctrl@10840000), active low; gpp1 the second bank (CON
++ *           0x10840020, DAT 0x10840024). A plain GPIO on G4 (the Pixel 10's goes through firmware), so the core's
++ *           hard reset works here.
++ *   POWER   DVDD 1.8 V = LDO25M, AVDD 3.3 V = LDO4M of the main PMIC (S2MPG14). Not switchable from here (no ACPM
++ *           client): the driver stands on what the boot loader left on, and says so when the chip does not answer.
++ *   TBN     The stock stack shares this bus with the AOC (touch_bus_negotiator, tbn,mode = 2). Under XNU no AOC
++ *           firmware asks for it, so the bus is the AP's.
++ * Every address can be overridden by a boot-arg (caiman_touch_spi=, _attn_pa=, _attn_bit=, _reset_pa=,
++ * _reset_bit=), as hakios.tcm.c's are: the first boot on hardware is the probe. Its first lines log the SPI and pin
++ * registers before anything is written.
++ *
++ * The SPI programming is drivers/spi/spi-s3c64xx.c of the mainline kernel: polled PIO, 8-bit words, manual chip
++ * select, full duplex one byte at a time (the RX FIFO level at bits 15+ of STATUS, the TX level at bits 6+).
++ */
++#include <libkern/libkern.h>
++#include <sys/systm.h>
++#include <sys/hakios.input.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++
++#include "hakios.tcm.h"
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern kern_return_t thread_terminate(thread_t thread);
++
++#define SPI_CH_CFG              0x00
++#define SPI_MODE_CFG            0x08
++#define SPI_CS_REG              0x0c
++#define SPI_INT_EN              0x10
++#define SPI_STATUS              0x14
++#define SPI_TX_DATA             0x18
++#define SPI_RX_DATA             0x1c
++#define SPI_PACKET_CNT          0x20
++#define SPI_PENDING_CLR         0x24
++#define SPI_SWAP_CFG            0x28
++#define USI_CON                 0xc4
++#define USI_OPTION              0xc8
++
++#define CH_CFG_SW_RST           (1u << 5)
++#define CH_CFG_RXCH_ON          (1u << 1)
++#define CH_CFG_TXCH_ON          (1u << 0)
++#define CS_REG_NSSOUT           (1u << 0)       /* 1 = chip select released */
++#define STATUS_TX_LVL(v)        (((v) >> 6) & 0x1ff)
++#define STATUS_RX_LVL(v)        (((v) >> 15) & 0x1ff)
++#define USI_CON_RESET           (1u << 0)
++#define USI_OPTION_CLKREQ_ON    (1u << 1)
++#define USI_OPTION_CLKSTOP_ON   (1u << 2)
++#define USI_MODE_SPI            0x2u
++
++#define CAIMAN_SPI_PA           0x111d0000ULL
++#define CAIMAN_USI_MODE_PA      0x1102101cULL
++#define CAIMAN_ATTN_PA          0x15060004ULL   /* gpn0 DAT */
++#define CAIMAN_ATTN_BIT         0
++#define CAIMAN_RESET_PA         0x10840024ULL   /* gpp1 DAT (CON 4 bytes before) */
++#define CAIMAN_RESET_BIT        1
++#define SPI_FIFO                64
++#define SPI_TIMEOUT_US          20000
++
++static vm_offset_t spi, attn_reg, reset_reg, usi_mode;
++static uint64_t boot_spi_pa = CAIMAN_SPI_PA, boot_attn_pa = CAIMAN_ATTN_PA, boot_reset_pa = CAIMAN_RESET_PA;
++static uint32_t boot_attn_bit = CAIMAN_ATTN_BIT, boot_reset_bit = CAIMAN_RESET_BIT;
++static uint32_t boot_poll_us = 4000, boot_delay_s = 20, boot_usi, boot_force_reset, boot_attn_blind;
++static unsigned spi_timeouts;
++
++static inline uint32_t
++rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static inline void
++wr(vm_offset_t base, uint32_t off, uint32_t value)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(base + off) = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static uint64_t
++micros_now(void)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000;
++}
++
++/* One chip-select frame, full duplex a byte at a time: out (or 0xff) is sent, in (if any) gets what came back. */
++static bool
++spi_frame(const uint8_t *out, uint8_t *in, uint32_t len)
++{
++	bool ok = true;
++
++	wr(spi, SPI_CH_CFG, CH_CFG_SW_RST);             /* empty both FIFOs */
++	wr(spi, SPI_CH_CFG, 0);
++	wr(spi, SPI_MODE_CFG, 0);                       /* 8-bit, PIO, no trailing count */
++	wr(spi, SPI_SWAP_CFG, 0);
++	wr(spi, SPI_PACKET_CNT, 0);
++	wr(spi, SPI_INT_EN, 0);
++	wr(spi, SPI_PENDING_CLR, 0xffffffffu);
++	wr(spi, SPI_CH_CFG, CH_CFG_TXCH_ON | CH_CFG_RXCH_ON);   /* mode 0: CPOL 0, CPHA 0 */
++	wr(spi, SPI_CS_REG, 0);                         /* manual select, asserted */
++	for (uint32_t i = 0; i < len && ok; i++) {
++		uint64_t start = micros_now();
++
++		while (STATUS_TX_LVL(rd(spi, SPI_STATUS)) >= SPI_FIFO) {
++			if (micros_now() - start > SPI_TIMEOUT_US) {
++				ok = false;
++				break;
++			}
++		}
++		if (!ok) {
++			break;
++		}
++		wr(spi, SPI_TX_DATA, out != NULL ? out[i] : 0xff);
++		start = micros_now();
++		while (STATUS_RX_LVL(rd(spi, SPI_STATUS)) == 0) {
++			if (micros_now() - start > SPI_TIMEOUT_US) {
++				ok = false;
++				break;
++			}
++		}
++		if (ok) {
++			uint32_t v = rd(spi, SPI_RX_DATA);
++
++			if (in != NULL) {
++				in[i] = (uint8_t)v;
++			}
++		}
++	}
++	wr(spi, SPI_CS_REG, CS_REG_NSSOUT);             /* released */
++	wr(spi, SPI_CH_CFG, 0);
++	if (!ok && spi_timeouts++ < 8) {
++		printf("caiman-touch: SPI timed out (status %08x): is the bus clock running?\n", rd(spi, SPI_STATUS));
++	}
++	return ok;
++}
++
++static bool
++bus_write(const uint8_t *data, uint32_t len)
++{
++	return spi_frame(data, NULL, len);
++}
++
++static bool
++bus_read(uint8_t *data, uint32_t len)
++{
++	return spi_frame(NULL, data, len);
++}
++
++static int
++bus_attn(void)
++{
++	if (boot_attn_blind) {
++		return -1;      /* the line is not trusted: the core reads anyway */
++	}
++	return (rd(attn_reg, 0) & (1u << boot_attn_bit)) == 0 ? 1 : 0;   /* active low */
++}
++
++/* The reset line, active low: assert = low. Its pin is made an output (CON nibble 1) the first time. */
++static bool
++bus_reset(bool assert)
++{
++	static bool configured;
++	uint32_t dat;
++
++	if (!configured) {
++		const uint32_t shift = boot_reset_bit * 4;
++		uint32_t con = rd(reset_reg - 4, 0);
++
++		con = (con & ~(0xfu << shift)) | (1u << shift);
++		wr(reset_reg - 4, 0, con);
++		configured = true;
++	}
++	dat = rd(reset_reg, 0);
++	dat = assert ? (dat & ~(1u << boot_reset_bit)) : (dat | (1u << boot_reset_bit));
++	wr(reset_reg, 0, dat);
++	return true;
++}
++
++static void
++bus_delay_us(uint32_t us)
++{
++	delay_for_interval(us, NSEC_PER_USEC);
++}
++
++static void
++bus_log(const char *format, va_list args)
++{
++	printf("caiman-touch: ");
++	vprintf(format, args);
++}
++
++static void
++caiman_tcm_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	static struct hakios_tcm_state state;
++
++	printf("caiman-touch: the touch screen starts in %u s\n", boot_delay_s);
++	delay_for_interval(boot_delay_s * 1000, NSEC_PER_MSEC);
++	spi = ml_io_map((vm_offset_t)boot_spi_pa, 0x1000);
++	attn_reg = ml_io_map((vm_offset_t)(boot_attn_pa & ~0xfffULL), 0x1000) + (boot_attn_pa & 0xfff);
++	reset_reg = ml_io_map((vm_offset_t)(boot_reset_pa & ~0xfffULL), 0x1000) + (boot_reset_pa & 0xfff);
++	if (spi == 0 || attn_reg == (boot_attn_pa & 0xfff) || reset_reg == (boot_reset_pa & 0xfff) ||
++	    (boot_reset_pa & 0xfff) < 4) {
++		printf("caiman-touch: the MMIO mappings failed\n");
++		goto out;
++	}
++	/* Before any write: what the boot loader left. */
++	printf("caiman-touch: spi %llx ch_cfg %08x mode %08x cs %08x status %08x usi_con %08x usi_option %08x\n",
++	    boot_spi_pa, rd(spi, SPI_CH_CFG), rd(spi, SPI_MODE_CFG), rd(spi, SPI_CS_REG), rd(spi, SPI_STATUS),
++	    rd(spi, USI_CON), rd(spi, USI_OPTION));
++	printf("caiman-touch: attn %llx bit %u = %u (con %08x), reset %llx bit %u = %u (con %08x)\n",
++	    boot_attn_pa, boot_attn_bit, (rd(attn_reg, 0) >> boot_attn_bit) & 1, rd(attn_reg - 4, 0),
++	    boot_reset_pa, boot_reset_bit, (rd(reset_reg, 0) >> boot_reset_bit) & 1, rd(reset_reg - 4, 0));
++	if (boot_usi) {
++		usi_mode = ml_io_map((vm_offset_t)(CAIMAN_USI_MODE_PA & ~0xfffULL), 0x1000);
++		if (usi_mode != 0) {
++			printf("caiman-touch: USI mode %08x -> SPI\n", rd(usi_mode, CAIMAN_USI_MODE_PA & 0xfff));
++			wr(usi_mode, CAIMAN_USI_MODE_PA & 0xfff, USI_MODE_SPI);
++		}
++		wr(spi, USI_CON, rd(spi, USI_CON) & ~USI_CON_RESET);
++		wr(spi, USI_OPTION, (rd(spi, USI_OPTION) | USI_OPTION_CLKREQ_ON) & ~USI_OPTION_CLKSTOP_ON);
++	}
++	wr(spi, SPI_CS_REG, CS_REG_NSSOUT);
++	hakios_tcm_bus = (struct hakios_tcm_bus){
++		.write = bus_write, .read = bus_read, .attn = bus_attn, .reset = bus_reset,
++		.delay_us = bus_delay_us, .log = bus_log,
++	};
++	if (!hakios_tcm_bring_up(&state, boot_force_reset != 0)) {
++		printf("caiman-touch: no TouchComm touch screen; rails LDO25M/LDO4M may be off (no PMIC client here)\n");
++		hakios_tcm_release_all(&state);
++		goto out;
++	}
++	printf("caiman-touch: TouchComm \"%s\" build %u ready, %ux%u; polling every %u us\n", state.part_number,
++	    state.build_id, state.max_x, state.max_y, boot_poll_us);
++	for (unsigned tick = 1, bad = 0;; tick++) {
++		if (hakios_tcm_bus.attn() != 0) {
++			if (hakios_tcm_dispatch(&state)) {
++				bad = 0;
++			} else if (++bad > 100) {
++				printf("caiman-touch: %u bad polls in a row; starting over\n", bad);
++				hakios_tcm_release_all(&state);
++				if (!hakios_tcm_bring_up(&state, true)) {
++					printf("caiman-touch: the re-bring-up failed; giving up\n");
++					goto out;
++				}
++				bad = 0;
++			}
++		}
++		if (tick % (60 * (1000000 / boot_poll_us)) == 0) {
++			printf("caiman-touch: %u messages, %u reports, %u finger positions, %u bad\n", state.messages,
++			    state.reports, state.touches, state.bad);
++		}
++		bus_delay_us(boot_poll_us);
++	}
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++hakios_caiman_tcm_init(void)
++{
++	uint32_t enabled = 0;
++	thread_t thread;
++
++	if (!PE_parse_boot_argn("caiman_touch", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	(void)PE_parse_boot_argn("caiman_touch_spi", &boot_spi_pa, sizeof(boot_spi_pa));
++	(void)PE_parse_boot_argn("caiman_touch_attn_pa", &boot_attn_pa, sizeof(boot_attn_pa));
++	(void)PE_parse_boot_argn("caiman_touch_attn_bit", &boot_attn_bit, sizeof(boot_attn_bit));
++	(void)PE_parse_boot_argn("caiman_touch_reset_pa", &boot_reset_pa, sizeof(boot_reset_pa));
++	(void)PE_parse_boot_argn("caiman_touch_reset_bit", &boot_reset_bit, sizeof(boot_reset_bit));
++	(void)PE_parse_boot_argn("caiman_touch_usi", &boot_usi, sizeof(boot_usi));
++	(void)PE_parse_boot_argn("caiman_touch_blind", &boot_attn_blind, sizeof(boot_attn_blind));
++	(void)PE_parse_boot_argn("caiman_touch_reset", &boot_force_reset, sizeof(boot_force_reset));
++	(void)PE_parse_boot_argn("touch_poll_us", &boot_poll_us, sizeof(boot_poll_us));
++	(void)PE_parse_boot_argn("touch_delay", &boot_delay_s, sizeof(boot_delay_s));
++	if (boot_poll_us < 250 || boot_poll_us > 100000) {
++		boot_poll_us = 4000;
++	}
++	if (boot_delay_s > 120) {
++		boot_delay_s = 20;
++	}
++	if (boot_attn_bit > 7 || boot_reset_bit > 7) {
++		printf("caiman-touch: bad pin bits\n");
++		return;
++	}
++	if (kernel_thread_start(caiman_tcm_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
+diff --git a/bsd/dev/hakios.input.c b/bsd/dev/hakios.input.c
+index 962481d..5f2d5f5 100644
+--- a/bsd/dev/hakios.input.c
++++ b/bsd/dev/hakios.input.c
+@@ -218,6 +218,7 @@ hakios_input_init(void)
+ 	hakios_virtio_input_init();
+ 	hakios_goodix_init();
+ 	hakios_tcm_init();       /* boot-arg blazer_touch=1: the Pixel 10 Pro's Synaptics TouchComm touch screen */
++	hakios_caiman_tcm_init();  /* boot-arg caiman_touch=1: the Pixel 9 Pro's Synaptics TouchComm touch screen (Tensor G4) */
+ 	hakios_buttons_init();
+ 	hakios_battery_init();
+ 	hakios_ufs_init();
+diff --git a/bsd/sys/hakios.input.h b/bsd/sys/hakios.input.h
+index b624b43..9031515 100644
+--- a/bsd/sys/hakios.input.h
++++ b/bsd/sys/hakios.input.h
+@@ -42,6 +42,7 @@ void hakios_input_init(void);
+ void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+ void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+ void hakios_tcm_init(void);            /* boot-arg blazer_touch=1: the Pixel 10 Pro's Synaptics TouchComm touch screen */
++void hakios_caiman_tcm_init(void);     /* boot-arg caiman_touch=1: the Pixel 9 Pro's Synaptics TouchComm touch screen (Tensor G4) */
+ void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
+ void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void hakios_blazer_ufs_init(void);    /* blazer_ufs=1/2 + blazer_ufs_live=1: Tensor G5 storage probe/takeover */
