@@ -91,7 +91,6 @@ jobs:
           if-no-files-found: warn
 
   bootimg:
-    if: false   # the G4 boot layer for this kernel is not ported yet
     runs-on: ubuntu-latest
     needs: build
     steps:
@@ -104,10 +103,10 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -y -q gcc-aarch64-linux-gnu
       - name: Shim + payload -> caiman boot image
         env:
-          # Full iOS boot from the HFS+ root in userdata (ios-sweet's boot-args, one CPU first).
-          # ufsrw/rootrw: the root is writable (tegu_ufs still refuses writes outside userdata).
-          # panicreset=0 keeps a panic on screen.
-          CMDLINE: debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 tegusample=- tegufb_noconsole=1 tegufb_quiet=1 tegufb_status=0
+          # Their kernel with the G4 drivers (xnu/patches/0009-0012): the HFS+ iOS root in userdata through
+          # caiman_ufs (the shim's UFSINIT=1 brings the link up; writes stay inside that partition), the Synaptics
+          # touch screen and the keys into the kernel's HID services. One CPU first, as main.
+          CMDLINE: debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress rd=ufsroot0 caiman_ufs=2 caiman_ufs_live=1 caiman_ufs_root=userdata caiman_ufs_write=1 caiman_touch=1 caiman_buttons=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1
         run: |
           K=$(ls k/kernel.development.* k/kernel.release.* 2>/dev/null | head -1)
           echo "kernel: $K"; test -n "$K"
