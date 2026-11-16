@@ -1,9 +1,9 @@
 name: caiman-xnu
-# Build XNU (xnu-8796 / iOS 16) for the Pixel 9 Pro (caiman, Tensor G4 / zumapro)
-# and pack it into the RAM-only boot image format caiman's ABL accepts
-# (MZ/flags 0xa Image header + unsigned AVB footer; Gate 0, 2026-11-13).
-# Based on plusminusios/hakios-komodo's komodo-xnu.yml (same SoC). The kernel
-# keeps the TEGU MACHINE_CONFIG slot, as komodo does.
+# Branch ios-on-pixel-10: the kernel of TheAndersMadsen/ios-on-pixel-10 (branch ios26 at 803ec97,
+# xnu/ios16-base/patches: xnu-8796.121.2 + 4 snapshot patches, BCM2837 machine config) in place of caiman-xnu's
+# TEGU series, ported to the Pixel 9 Pro (caiman, Tensor G4 / zumapro). xnu/patches: 0001-0004 theirs, unchanged;
+# 0000 + 0005 build libpthread's kernel half in (they link an out-of-tree libpthread_kext.a); 0006-0007 are
+# caiman-xnu's new-clang and Xcode 16 fixes. The boot image job is off until the G4 boot layer is ported.
 
 on:
   workflow_dispatch:
@@ -24,9 +24,9 @@ concurrency:
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
   DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
-  MACOS_VERSION: "13.5"
+  MACOS_VERSION: "13.4"   # xnu-8796.121.2, their base (c54f35c)
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
-  MACHINE_CONFIG: TEGU
+  MACHINE_CONFIG: BCM2837
 
 jobs:
   build:
@@ -34,6 +34,15 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
+      - name: Our series applies to xnu-8796.121.2 in order (darwin-xnu-build only warns on a failed patch)
+        run: |
+          git init -q chk && git -C chk fetch -q --depth 1 https://github.com/apple-oss-distributions/xnu c54f35ca767986246321eb901baf8f5ff7923f6a
+          git -C chk checkout -q FETCH_HEAD
+          for p in xnu/patches/*.patch; do
+            git -C chk apply --whitespace=nowarn "$PWD/$p" || { echo "::error::$p does not apply"; exit 1; }
+          done
+          rm -rf chk
 
       - name: Fetch build script + patch series
         run: |
@@ -77,6 +86,7 @@ jobs:
           if-no-files-found: warn
 
   bootimg:
+    if: false   # the G4 boot layer for this kernel is not ported yet
     runs-on: ubuntu-latest
     needs: build
     steps:

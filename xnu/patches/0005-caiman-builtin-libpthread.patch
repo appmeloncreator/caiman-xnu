@@ -1,0 +1,115 @@
+diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
+index c41619f..f34c923 100644
+--- a/bsd/conf/Makefile.template
++++ b/bsd/conf/Makefile.template
+@@ -44,6 +44,13 @@ CFLAGS+= -include meta_features.h -DDRIVER_PRIVATE \
+         -Warray-bounds-pointer-arithmetic
+ SFLAGS+= -include meta_features.h
+ 
++# libpthread's kernel half, built in (bsd/pthread/hk_pthread_compat.h)
++HK_PTHREAD_ROOT = $(SRCROOT)/bsd/pthread/hk_libpthread
++HK_PTHREAD_INC = -I$(HK_PTHREAD_ROOT) -I$(HK_PTHREAD_ROOT)/private -I$(HK_PTHREAD_ROOT)/include
++hk_pthread_init.o_INCFLAGS = $(HK_PTHREAD_INC)
++hk_pthread_support.o_INCFLAGS = $(HK_PTHREAD_INC)
++hk_pthread_synch.o_INCFLAGS = $(HK_PTHREAD_INC)
++
+ #
+ # Apple OSS HFS built in (bsd/laguna_hfs): compiled like the kext, see
+ # laguna_hfs_compat.h. The compat header must come after the kernel's -D
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 5efbba1..f1b5adb 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -449,6 +449,9 @@ bsd/security/audit/audit_worker.c		optional config_audit
+ 
+ bsd/pthread/pthread_shims.c		standard
+ bsd/pthread/pthread_kext_static.c    standard
++bsd/pthread/hk_pthread_init.c	standard
++bsd/pthread/hk_pthread_support.c	standard
++bsd/pthread/hk_pthread_synch.c	standard
+ bsd/pthread/pthread_priority.c		standard
+ bsd/pthread/pthread_workqueue.c		standard
+ 
+diff --git a/bsd/pthread/hk_pthread_compat.h b/bsd/pthread/hk_pthread_compat.h
+new file mode 100644
+index 0000000..a7e0713
+--- /dev/null
++++ b/bsd/pthread/hk_pthread_compat.h
+@@ -0,0 +1,21 @@
++/*
++ * caiman (Pixel 9 Pro) port of ios-on-pixel-10: Apple libpthread-514.100.2's kernel half built into the kernel,
++ * in place of the out-of-tree libpthread_kext.a that bsd/pthread/pthread_kext_static.c starts. The sources are
++ * staged into bsd/pthread/hk_libpthread by xnu/patches/0000-stage-libpthread.sh (after caiman-xnu's TEGU provider).
++ * They are compiled with their kext view of the BSD headers; names that collide with the kernel side are renamed.
++ */
++#ifndef HK_PTHREAD_COMPAT_H
++#define HK_PTHREAD_COMPAT_H
++#undef BSD_KERNEL_PRIVATE
++#undef XNU_KERNEL_PRIVATE
++#define __PTHREAD_EXPOSE_INTERNALS__ 1
++#define NEEDS_SCHED_CALL_T 1
++/* The seven-argument kext API forwards to the eight-argument kernel vm_fault. */
++#define vm_fault vm_fault_external
++#define pthread_kern hk_pthread_kern
++#define current_uthread hk_pthread_current_uthread
++#define pthread_stop hk_pthread_stop
++/* os/log passes &__dso_handle as the containing Mach-O image address. */
++extern void *hk_pthread_log_image __asm("__mh_execute_header");
++#define __dso_handle hk_pthread_log_image
++#endif
+diff --git a/bsd/pthread/hk_pthread_init.c b/bsd/pthread/hk_pthread_init.c
+new file mode 100644
+index 0000000..d3cb209
+--- /dev/null
++++ b/bsd/pthread/hk_pthread_init.c
+@@ -0,0 +1,5 @@
++/* libpthread-514.100.2 kern_init.c, built in (hk_pthread_compat.h); pthread_kext_static.c calls its pthread_start. */
++#include "hk_pthread_compat.h"
++#include "hk_libpthread/kern/kern_init.c"
++/* The provider's full layout must fit the kernel's reserved storage (bsd/sys/pthread_internal.h). */
++_Static_assert(sizeof(struct ksyn_waitq_element) == 56, "update ksyn storage in sys/pthread_internal.h");
+diff --git a/bsd/pthread/hk_pthread_support.c b/bsd/pthread/hk_pthread_support.c
+new file mode 100644
+index 0000000..533e212
+--- /dev/null
++++ b/bsd/pthread/hk_pthread_support.c
+@@ -0,0 +1,3 @@
++/* libpthread-514.100.2 kern_support.c, built in (hk_pthread_compat.h). */
++#include "hk_pthread_compat.h"
++#include "hk_libpthread/kern/kern_support.c"
+diff --git a/bsd/pthread/hk_pthread_synch.c b/bsd/pthread/hk_pthread_synch.c
+new file mode 100644
+index 0000000..ddd9fca
+--- /dev/null
++++ b/bsd/pthread/hk_pthread_synch.c
+@@ -0,0 +1,3 @@
++/* libpthread-514.100.2 kern_synch.c, built in (hk_pthread_compat.h). */
++#include "hk_pthread_compat.h"
++#include "hk_libpthread/kern/kern_synch.c"
+diff --git a/bsd/sys/pthread_internal.h b/bsd/sys/pthread_internal.h
+index 42e23d8..3a969ec 100644
+--- a/bsd/sys/pthread_internal.h
++++ b/bsd/sys/pthread_internal.h
+@@ -34,7 +34,8 @@
+ 
+ struct ksyn_waitq_element {
+ #if __LP64__
+-	char opaque[48];
++	/* libpthread-514.100.2 (built in: bsd/pthread/hk_pthread_init.c) includes the trailing kwe_uth pointer. */
++	char opaque[56];
+ #else
+ 	char opaque[32];
+ #endif
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index 252d500..615b1df 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -857,7 +857,7 @@ LDFILES_KERNEL_ONLY = $(TARGET)/all-kpi.exp $(TARGET)/all-alias.exp $(TARGET)/sy
+ # Default runtime libraries to be linked with the kernel
+ #
+ LD_KERNEL_LIBS	   = -lcc_kext
+-LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel -lpthread_kext
++LD_KERNEL_ARCHIVES = $(LDFLAGS_KERNEL_SDK) -lfirehose_kernel
+ # Darwin-on-hakios: objects made outside this tree, linked when the build is given any (the
+ # Wi-Fi driver, see bsd/dev/hakios.lx.c)
+ LD_KERNEL_ARCHIVES += $(HAKIOS_OBJECTS)

@@ -1,3 +1,22 @@
+# Branch ios-on-pixel-10: their kernel on caiman
+
+This branch replaces caiman-xnu's own kernel series (main, TEGU, hakios-komodo lineage) with the kernel of
+[TheAndersMadsen/ios-on-pixel-10](https://github.com/TheAndersMadsen/ios-on-pixel-10) (Pixel 10 Pro, Tensor G5),
+branch `ios26` at `803ec97`, and ports it to the Pixel 9 Pro (Tensor G4). main is untouched.
+
+What their repository publishes: the iOS 16 kernel (`xnu/ios16-base/patches`, a snapshot on Apple's
+`xnu-8796.121.2`, commit `c54f35c`; applied here they give their stated tree hash `81a628e7`), their Tensor G5 shim and
+tools. Their iOS 26 kernel (XNU 12377) is not published, so this branch boots iOS 16 like main.
+
+- `xnu/patches/0001-0004`: theirs, unchanged.
+- `0000-stage-libpthread.sh` + `0005`: libpthread-514.100.2's kernel half built in; their link wants an out-of-tree
+  `libpthread_kext.a` (started by their `bsd/pthread/pthread_kext_static.c`). After main's TEGU provider.
+- `0006`, `0007`: main's new-clang flag fix and Xcode 16 `IORPC.kernelContent` backport (their tree lacks both).
+- CI (`.github/workflows/xnu.yml`): macOS 13.4 sources (`xnu-8796.121.2`), machine config `BCM2837`, and a strict
+  check that the series applies. The boot image job is off until the G4 layer is ported: their display and UFS
+  drivers are G5 (`laguna_dc9x00`, `blazer_ufs`, switched on by `blazer_*` boot arguments); on caiman the display
+  falls back to ABL's framebuffer and the root comes from the payload's memory disk or main's G4 UFS path.
+
 # caiman-port: iOS/XNU bring-up for the Pixel 9 Pro (caiman, Tensor G4 / zumapro)
 
 Based on [hakios-komodo](https://github.com/plusminusios/hakios-komodo) (Pixel 9 Pro XL, same SoC).

@@ -2,14 +2,14 @@
 # dxb runs patches/*.sh from the XNU source root before applying *.patch.
 set -euo pipefail
 
-[[ "${MACHINE_CONFIG:-}" == TEGU ]] || exit 0
-[[ "${MACOS_VERSION:-}" == 13.5 ]] || {
-    echo 'TEGU libpthread integration requires xnu-8796.141.3 (macOS 13.5)' >&2
+[[ "${MACHINE_CONFIG:-}" == BCM2837 ]] || exit 0
+[[ "${MACOS_VERSION:-}" == 13.4 ]] || {
+    echo 'the built-in libpthread needs xnu-8796.121.2 (macOS 13.4)' >&2
     exit 1
 }
 [[ -f bsd/pthread/pthread_shims.c ]] || exit 1
 
-# libpthread-514.100.2 is paired with xnu-8796.141.3 in Apple's macos-135
+# libpthread-514.100.2 is paired with xnu-8796.121.2 in macos-134
 # release.json. Fetch the immutable commit, never a moving branch/tag.
 pthread_sha=a6c70ca0e544347a0377babf748f831577ec24f9
 pthread_tmp=$(mktemp -d)
@@ -26,7 +26,7 @@ import shutil
 import sys
 
 source = Path(sys.argv[1])
-target = Path('bsd/pthread/tegu_libpthread')
+target = Path('bsd/pthread/hk_libpthread')
 if target.exists():
     raise SystemExit(f'refusing to overwrite existing provider: {target}')
 # Preserve upstream copyright/license headers; no downloaded sources in git.
@@ -61,5 +61,5 @@ PY
 # Kernel builds use -nostdinc. Carry the real SDK target definitions beside
 # the provider so local compiles from the uploaded build tree work as well.
 pthread_sdk=$(xcrun --sdk macosx --show-sdk-path)
-cp "$pthread_sdk/usr/include/TargetConditionals.h" bsd/pthread/tegu_libpthread/
-echo "Staged libpthread-514.100.2 ($pthread_sha) for TEGU"
+cp "$pthread_sdk/usr/include/TargetConditionals.h" bsd/pthread/hk_libpthread/
+echo "Staged libpthread-514.100.2 ($pthread_sha) (built in, xnu/patches/0005)"
