@@ -55,6 +55,9 @@ jobs:
           # their own build compiles the kernel against the iPhoneOS SDK; darwin-xnu-build's kernel make lines say macosx.
           sed -i '' 's/SDKROOT=macosx TARGET_CONFIGS=/SDKROOT=iphoneos TARGET_CONFIGS=/g' dxb/build.sh
           grep -c 'SDKROOT=iphoneos TARGET_CONFIGS=' dxb/build.sh
+          # The kernel links libfirehose_kernel.a (libdispatch), which must then be an iOS object as well.
+          sed -i '' 's/install -target libfirehose_kernel -sdk macosx ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/install -target libfirehose_kernel -sdk iphoneos ARCHS="arm64e arm64" VALID_ARCHS="arm64e arm64"/' dxb/build.sh
+          grep -n 'target libfirehose_kernel' dxb/build.sh
           xcrun --sdk iphoneos --show-sdk-path
           ls dxb/patches | wc -l; ls dxb/patches | tail -12
 
