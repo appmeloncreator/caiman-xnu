@@ -59,7 +59,13 @@ jobs:
         working-directory: dxb
         env:
           MAKEFLAGS: ${{ inputs.keep_going == 'true' && '-k' || '' }}
-        run: bash build.sh
+        run: |
+          set -o pipefail
+          bash build.sh 2>&1 | tee ../build.log
+          # darwin-xnu-build only warns when a patch does not apply; one of ours (NNNN-*.patch) must never be skipped.
+          if grep -E "Skipping patch .*/[0-9]{4}-[^/]*\.patch" ../build.log; then
+            echo "::error::one of our numbered patches was skipped"; exit 1
+          fi
 
       - name: Collect
         if: always()
