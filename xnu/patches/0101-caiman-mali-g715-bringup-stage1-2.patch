@@ -19,19 +19,19 @@ index 2feb1d9..43ee743 100644
  bsd/dev/mem.c				standard
 diff --git a/bsd/dev/tegu_mali_zuma.c b/bsd/dev/tegu_mali_zuma.c
 new file mode 100644
-index 0000000..49bd026
+index 0000000..7e584e1
 --- /dev/null
 +++ b/bsd/dev/tegu_mali_zuma.c
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,223 @@
 +/*
 + * TEGU Mali (zumapro / Tensor G4, caiman): Mali-G715 (Valhall v11, CSF) bring-up, stages 1-2.
 + *
 + * Stage 1 (mali=1): read the GPU power domain status from the PMU and, only when the domain is on, map the GPU
 + * and read GPU_ID, L2/core features and the present-core masks. Reading the GPU block while its domain is off can
 + * stall the bus on Exynos-derived SoCs, so nothing in the GPU window is touched before the status says "on".
-+ * Stage 2 (mali=2): when the domain is off and the ADT gives a configuration register, write the "on" value
-+ * (Exynos power-domain CONFIGURATION/STATUS pair, as Linux exynos-pd / Google's gs power-domain driver do) and
-+ * poll STATUS with a timeout before stage 1.
++ * Stage 2 (mali=2): when the domain is off, run Google's zuma power-on sequence (pd-g3d, TZPC restore SMC, GPU PLLs,
++ * pd-embedded_g3d), see mali_power_on() below,
++ * then stage 1.
 + *
 + * Register layout follows the published Mali CSF bring-up in Ken-u/Mali (Mali-G610 on RK3588) and Linux panthor
 + * (Mali-Gx15 support, Arm 2025). Addresses come from ADT /tegu-mali (mkadt_caiman.py); zero means "not measured
@@ -91,6 +91,95 @@ index 0000000..49bd026
 +	return va ? (volatile uint32_t *)(va + (pa & (MALI_PAGE - 1))) : NULL;
 +}
 +
++/*
++ * Power-on sequence: Google's public CAL tables for zuma (google-modules/soc/gs, android-gs-caimito-6.1-android16,
++ * drivers/soc/google/cal-if/zuma/flexpmu_cal_local_zuma.h: g3d_on[], embedded_g3d_on[]) and the TZPC restore in
++ * drivers/soc/google/exynos-pd_el3.c (exynos_pd_tz_restore), which Linux runs after a domain with need_smc powers
++ * on. The addresses were confirmed on caiman's live device tree: pd-g3d@15461A80 (need_smc 0x1ee10204),
++ * pd-embedded_g3d@15461C80, PMU 0x15460000.
++ */
++#define PMU_BASE                0x15460000ULL
++#define CMU_G3D_BASE            0x1ee00000ULL
++#define SMC_CMD_PREPARE_PD_ONOFF 0x82000410ULL  /* include/linux/soc/samsung/exynos-smc.h */
++#define EXYNOS_WAKEUP_PD_DOWN   1ULL             /* include/soc/google/exynos-el3_mon.h */
++#define RUNTIME_PM_TZPC_GROUP   2ULL
++
++static int
++mali_wr(uint64_t pa, uint32_t mask, uint32_t value)    /* PMUCAL_WRITE: read-modify-write under mask */
++{
++	volatile uint32_t *r = mali_map_reg(pa);
++	if (r == NULL) {
++		printf("TEGU MALI: map of %#llx failed\n", pa);
++		return 0;
++	}
++	*r = (*r & ~mask) | (value & mask);
++	return 1;
++}
++
++static int
++mali_wait(uint64_t pa, uint32_t mask, uint32_t value)  /* PMUCAL_WAIT, up to 100 ms */
++{
++	volatile uint32_t *r = mali_map_reg(pa);
++	if (r == NULL) {
++		return 0;
++	}
++	for (int i = 0; i < 1000; i++) {
++		if ((*r & mask) == value) {
++			return 1;
++		}
++		delay(100);
++	}
++	printf("TEGU MALI: timeout at %#llx (%#x, want %#x under %#x)\n", pa, *r, value, mask);
++	return 0;
++}
++
++static uint64_t
++mali_smc4(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3)
++{
++	register uint64_t r0 __asm__("x0") = x0;
++	register uint64_t r1 __asm__("x1") = x1;
++	register uint64_t r2 __asm__("x2") = x2;
++	register uint64_t r3 __asm__("x3") = x3;
++	__asm__ volatile ("smc #0" : "+r"(r0), "+r"(r1), "+r"(r2), "+r"(r3) : : "x4", "x5", "x6", "x7", "x8", "x9",
++	    "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	return r0;
++}
++
++static int
++mali_power_on(uint32_t need_smc)
++{
++	/* g3d_on[]: top domain */
++	if (!mali_wr(PMU_BASE + 0x1a80, 0x1, 0x1) || !mali_wait(PMU_BASE + 0x1a84, 0x1, 0x1)) {
++		return 0;
++	}
++	printf("TEGU MALI: pd-g3d on\n");
++	if (need_smc) {
++		uint64_t ret = mali_smc4(SMC_CMD_PREPARE_PD_ONOFF, EXYNOS_WAKEUP_PD_DOWN, need_smc, RUNTIME_PM_TZPC_GROUP);
++		printf("TEGU MALI: TZPC restore smc(%#llx, 1, %#x, 2) = %#llx\n", SMC_CMD_PREPARE_PD_ONOFF, need_smc, ret);
++	}
++	/* embedded_g3d_on[]: GPU PLLs and clock muxes in CMU_G3D (inside the top domain), then the core domain */
++	if (!mali_wr(CMU_G3D_BASE + 0x0104, 0xffffffff, 0x38000003) || !mali_wr(CMU_G3D_BASE + 0x0100, 0x10, 0x10) ||
++	    !mali_wr(CMU_G3D_BASE + 0x0184, 0xffffffff, 0x38000003) || !mali_wr(CMU_G3D_BASE + 0x0180, 0x10, 0x10) ||
++	    !mali_wr(CMU_G3D_BASE + 0x0630, 0x10, 0x10) || !mali_wr(CMU_G3D_BASE + 0x0640, 0x10, 0x10) ||
++	    !mali_wr(CMU_G3D_BASE + 0x0650, 0x10, 0x10) || !mali_wr(CMU_G3D_BASE + 0x0660, 0x10, 0x10)) {
++		return 0;
++	}
++	{
++		/* PMUCAL_SET_BIT_ATOMIC EMBEDDED_G3D_OUT (0x1ca0): write the bits to the PMU's atomic-set alias offset|0xc000 */
++		volatile uint32_t *set = mali_map_reg(PMU_BASE + (0x1ca0 | 0xc000));
++		if (set == NULL) {
++			return 0;
++		}
++		*set = 0x2;
++	}
++	delay(0x118);
++	if (!mali_wr(PMU_BASE + 0x1c80, 0x1, 0x1) || !mali_wait(PMU_BASE + 0x1c84, 0x1, 0x1)) {
++		return 0;
++	}
++	printf("TEGU MALI: pd-embedded_g3d on\n");
++	return 1;
++}
++
 +void
 +tegu_mali_zuma_start(void)
 +{
@@ -129,21 +218,13 @@ index 0000000..49bd026
 +	}
 +	on = (*st & status[1]) == status[1];
 +	printf("TEGU MALI: power domain status %#x -> %s\n", *st, on ? "on" : "off");
-+	if (!on && mali_level >= 2 && config[0] != 0) {
-+		volatile uint32_t *cf = mali_map_reg(config[0]);
-+		if (cf == NULL) {
-+			printf("TEGU MALI: map of PMU config %#x failed\n", config[0]);
-+			return;
-+		}
-+		*cf = config[1];
-+		for (int i = 0; i < 1000 && !on; i++) {         /* up to 100 ms */
-+			delay(100);
-+			on = (*st & status[1]) == status[1];
-+		}
-+		printf("TEGU MALI: power-on wrote %#x, status %#x -> %s\n", config[1], *st, on ? "on" : "TIMEOUT");
++	if (!on && mali_level >= 2) {
++		/* pmu-config[0] carries pd-g3d's need_smc address (0 = skip the TZPC restore) */
++		on = mali_power_on(config[0]) && (*st & status[1]) == status[1];
++		printf("TEGU MALI: power-on sequence %s, status %#x\n", on ? "done" : "FAILED", *st);
 +	}
 +	if (!on) {
-+		printf("TEGU MALI: domain off; GPU registers left untouched (mali=2 with pmu-config powers it)\n");
++		printf("TEGU MALI: domain off; GPU registers left untouched (mali=2 runs the power-on sequence)\n");
 +		return;
 +	}
 +	vm_offset_t gva = ml_io_map((vm_offset_t)reg[0], MALI_PAGE);

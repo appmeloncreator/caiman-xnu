@@ -265,8 +265,8 @@ def build(qemu=False, highmem=False, seed=None):
     mali = node('tegu-mali', [
         ph(),
         ('reg', struct.pack('<2I', 0x1F000000, 0x480000)),
-        ('pmu-status', struct.pack('<2I', 0, 0)),
-        ('pmu-config', struct.pack('<2I', 0, 0)),
+        ('pmu-status', struct.pack('<2I', 0x15461C84, 0x1)),   # pd-embedded_g3d STATUS bit 0 (gpu_pmu_status_reg_offset 0x1c84)
+        ('pmu-config', struct.pack('<2I', 0x1EE10204, 0)),     # pd-g3d need_smc (TZPC restore address)
     ])
 
     defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
