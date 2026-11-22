@@ -258,6 +258,17 @@ def build(qemu=False, highmem=False, seed=None):
         ('active-low', u32(1)),
     ])
 
+    # Mali-G715 for bsd/dev/tegu_mali_zuma.c (xnu patch 0101): reg = GPU base + window (zuma-gpu.dtsi
+    # mali@1F000000 size 0x480000, Tensor G3; confirm on caiman from the live DTB). pmu-status / pmu-config are
+    # (physical address, mask or value) of the pd_g3d power domain; 0 until read from the phone, so the driver
+    # only reports and never touches the GPU window.
+    mali = node('tegu-mali', [
+        ph(),
+        ('reg', struct.pack('<2I', 0x1F000000, 0x480000)),
+        ('pmu-status', struct.pack('<2I', 0, 0)),
+        ('pmu-config', struct.pack('<2I', 0, 0)),
+    ])
+
     defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
 
     buttons = node('buttons', [
@@ -279,7 +290,7 @@ def build(qemu=False, highmem=False, seed=None):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs, keys]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs, keys, mali]))
 
 
 if __name__ == '__main__':

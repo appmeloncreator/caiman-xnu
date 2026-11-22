@@ -1,0 +1,182 @@
+caiman: Mali-G715 (Tensor G4) bring-up, stages 1-2
+
+Reads the GPU power-domain status from the PMU, optionally powers the domain on (mali=2), then reads GPU_ID,
+
+L2/core features and present-core masks. Nothing in the GPU window is touched while the domain is off.
+
+Addresses come from ADT /tegu-mali; zero = not measured yet (driver only reports). Layout follows
+
+Ken-u/Mali (Mali-G610 CSF on RK3588) and Linux panthor's Mali-Gx15 support.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 2feb1d9..43ee743 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -1,3 +1,4 @@
+ bsd/dev/tegu_usb.c			standard
+ bsd/dev/tegu_keys_zuma.c		standard
++bsd/dev/tegu_mali_zuma.c		standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/dev/tegu_mali_zuma.c b/bsd/dev/tegu_mali_zuma.c
+new file mode 100644
+index 0000000..49bd026
+--- /dev/null
++++ b/bsd/dev/tegu_mali_zuma.c
+@@ -0,0 +1,142 @@
++/*
++ * TEGU Mali (zumapro / Tensor G4, caiman): Mali-G715 (Valhall v11, CSF) bring-up, stages 1-2.
++ *
++ * Stage 1 (mali=1): read the GPU power domain status from the PMU and, only when the domain is on, map the GPU
++ * and read GPU_ID, L2/core features and the present-core masks. Reading the GPU block while its domain is off can
++ * stall the bus on Exynos-derived SoCs, so nothing in the GPU window is touched before the status says "on".
++ * Stage 2 (mali=2): when the domain is off and the ADT gives a configuration register, write the "on" value
++ * (Exynos power-domain CONFIGURATION/STATUS pair, as Linux exynos-pd / Google's gs power-domain driver do) and
++ * poll STATUS with a timeout before stage 1.
++ *
++ * Register layout follows the published Mali CSF bring-up in Ken-u/Mali (Mali-G610 on RK3588) and Linux panthor
++ * (Mali-Gx15 support, Arm 2025). Addresses come from ADT /tegu-mali (mkadt_caiman.py); zero means "not measured
++ * yet" and the driver only reports. Firmware (CSF/MCU) is stage 3 and not here.
++ */
++#if defined(ARM64_BOARD_CONFIG_TEGU)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++#include <stdint.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void delay(int usec);
++void tegu_mali_zuma_start(void);
++
++#define MALI_PAGE               0x1000UL
++
++/* GPU control registers (Mali Valhall/CSF, panthor_regs.h names) */
++#define GPU_ID                  0x000
++#define GPU_L2_FEATURES         0x004
++#define GPU_CORE_FEATURES       0x008
++#define GPU_TILER_FEATURES      0x00c
++#define GPU_MEM_FEATURES        0x010
++#define GPU_MMU_FEATURES        0x014
++#define GPU_AS_PRESENT          0x018
++#define GPU_CSF_ID              0x01c
++#define GPU_STATUS              0x034
++#define GPU_SHADER_PRESENT_LO   0x100
++#define GPU_SHADER_PRESENT_HI   0x104
++#define GPU_TILER_PRESENT_LO    0x110
++#define GPU_L2_PRESENT_LO       0x120
++
++static uint32_t mali_level;
++
++static int
++mali_prop_u32(DTEntry node, const char *name, uint32_t *out, unsigned n)
++{
++	void const *p = NULL;
++	unsigned int size = 0;
++	if (SecureDTGetProperty(node, name, &p, &size) != kSuccess || size < n * 4) {
++		return 0;
++	}
++	for (unsigned i = 0; i < n; i++) {
++		out[i] = ((uint32_t const *)p)[i];
++	}
++	return 1;
++}
++
++static volatile uint32_t *
++mali_map_reg(uint64_t pa)
++{
++	vm_offset_t va = ml_io_map((vm_offset_t)(pa & ~(MALI_PAGE - 1)), MALI_PAGE);
++	return va ? (volatile uint32_t *)(va + (pa & (MALI_PAGE - 1))) : NULL;
++}
++
++void
++tegu_mali_zuma_start(void)
++{
++	static int started;
++	DTEntry node;
++	uint32_t reg[2] = { 0, 0 };             /* GPU base (low 32 bits suffice on zumapro), window size */
++	uint32_t status[2] = { 0, 0 };          /* PMU STATUS physical address, "on" mask */
++	uint32_t config[2] = { 0, 0 };          /* PMU CONFIGURATION physical address, "on" value */
++	volatile uint32_t *st = NULL;
++	int on;
++
++	if (started) {
++		return;
++	}
++	started = 1;
++	(void)PE_parse_boot_argn("mali", &mali_level, sizeof(mali_level));
++	if (mali_level == 0) {
++		return;
++	}
++	if (SecureDTLookupEntry(NULL, "/tegu-mali", &node) != kSuccess || !mali_prop_u32(node, "reg", reg, 2)) {
++		printf("TEGU MALI: no ADT /tegu-mali, GPU bring-up skipped\n");
++		return;
++	}
++	(void)mali_prop_u32(node, "pmu-status", status, 2);
++	(void)mali_prop_u32(node, "pmu-config", config, 2);
++	printf("TEGU MALI: level %u, GPU %#x+%#x, PMU status %#x mask %#x, config %#x value %#x\n", mali_level,
++	    reg[0], reg[1], status[0], status[1], config[0], config[1]);
++	if (reg[0] == 0 || status[0] == 0 || status[1] == 0) {
++		printf("TEGU MALI: GPU or power-domain address not measured yet; not touching the GPU\n");
++		return;
++	}
++	st = mali_map_reg(status[0]);
++	if (st == NULL) {
++		printf("TEGU MALI: map of PMU status %#x failed\n", status[0]);
++		return;
++	}
++	on = (*st & status[1]) == status[1];
++	printf("TEGU MALI: power domain status %#x -> %s\n", *st, on ? "on" : "off");
++	if (!on && mali_level >= 2 && config[0] != 0) {
++		volatile uint32_t *cf = mali_map_reg(config[0]);
++		if (cf == NULL) {
++			printf("TEGU MALI: map of PMU config %#x failed\n", config[0]);
++			return;
++		}
++		*cf = config[1];
++		for (int i = 0; i < 1000 && !on; i++) {         /* up to 100 ms */
++			delay(100);
++			on = (*st & status[1]) == status[1];
++		}
++		printf("TEGU MALI: power-on wrote %#x, status %#x -> %s\n", config[1], *st, on ? "on" : "TIMEOUT");
++	}
++	if (!on) {
++		printf("TEGU MALI: domain off; GPU registers left untouched (mali=2 with pmu-config powers it)\n");
++		return;
++	}
++	vm_offset_t gva = ml_io_map((vm_offset_t)reg[0], MALI_PAGE);
++	if (gva == 0) {
++		printf("TEGU MALI: map of GPU %#x failed\n", reg[0]);
++		return;
++	}
++	volatile uint32_t *g = (volatile uint32_t *)gva;
++#define R(o) g[(o) / 4]
++	uint32_t id = R(GPU_ID);
++	printf("TEGU MALI: GPU_ID %#x = arch %u.%u.%u product %#x version %u.%u status %u\n", id, id >> 28,
++	    (id >> 24) & 0xf, (id >> 20) & 0xf, (id >> 16) & 0xf, (id >> 12) & 0xf, (id >> 4) & 0xff, id & 0xf);
++	printf("TEGU MALI: L2 %#x CORE %#x TILER %#x MEM %#x MMU %#x AS %#x CSF %#x STATUS %#x\n", R(GPU_L2_FEATURES),
++	    R(GPU_CORE_FEATURES), R(GPU_TILER_FEATURES), R(GPU_MEM_FEATURES), R(GPU_MMU_FEATURES), R(GPU_AS_PRESENT),
++	    R(GPU_CSF_ID), R(GPU_STATUS));
++	printf("TEGU MALI: SHADER_PRESENT %#x:%#x TILER_PRESENT %#x L2_PRESENT %#x (%s)\n", R(GPU_SHADER_PRESENT_HI),
++	    R(GPU_SHADER_PRESENT_LO), R(GPU_TILER_PRESENT_LO), R(GPU_L2_PRESENT_LO),
++	    (id >> 28) == 11 ? "Valhall v11 = Mali-Gx15 family" : "unexpected architecture");
++#undef R
++}
++#endif /* ARM64_BOARD_CONFIG_TEGU */
+diff --git a/bsd/dev/tegu_ufs.c b/bsd/dev/tegu_ufs.c
+index 2d445a4..9bca50d 100644
+--- a/bsd/dev/tegu_ufs.c
++++ b/bsd/dev/tegu_ufs.c
+@@ -2,5 +2,10 @@
+ 	}
+ 	/* caiman: GPIO power/volume keys (bsd/dev/tegu_keys_zuma.c, ADT /tegu-keys) */
+ 	tegu_keys_zuma_start();
++	/* caiman: Mali-G715 bring-up stages 1-2 (bsd/dev/tegu_mali_zuma.c, ADT /tegu-mali, boot-arg mali=N) */
++	{
++		extern void tegu_mali_zuma_start(void);
++		tegu_mali_zuma_start();
++	}
+ 	return 0;
+ }
