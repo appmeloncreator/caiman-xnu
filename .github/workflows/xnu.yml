@@ -108,7 +108,7 @@ jobs:
           mkdir -p out
           for v in fast safe; do
             case $v in
-              fast) X="cpus=8 tegutouch=1" ;;     # 8 cores + touch
+              fast) X="cpus=1 tegutouch=1" ;;     # touch; cpus=8 panics (Kernel data abort, 2026-12-07)
               safe) X="cpus=1 tegutouch=0" ;;     # the old known-good CPU setup, no touch
             esac
             python3 -I mkpayload.py "$K" caiman-hi.adt payload-$v.bin \

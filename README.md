@@ -189,6 +189,13 @@ wrong screen size, low fps. Causes found in the code and the fixes:
 CI now builds `caiman-fast.img` (cpus=8, touch) and `caiman-safe.img` (cpus=1, touch off). The
 `/product` node needs `research/d22ap.adt`, packed locally only (no Apple software on GitHub); the CI images lack it.
 
+### 2026-12-07: first boot of this branch, iOS root built on Linux
+userdata flashed with the Linux-built root (48/48 chunks, 440 s). The full-screen 8-core boot
+panicked: `panic(cpu 1 ...): Kernel data abort`, shortly after `TEGU FB` started the scaled
+1280x2772 output. ("handshake structure not initialized" after it is only the shmem coredump stage.)
+The user recalls the same panic from earlier 8-core runs: **cpus=8 panics; use cpus=1.** The CI
+fast image is now cpus=1. Multi-core needs its own investigation.
+
 ### BLOCKER (2026-12-07): touch SPI has no clock. 3 attempts, parked
 RAM-only probes (`fastboot boot`, read-only cmdline, `tegutouchdelay=3`) on the phone:
 1. **Probe 1, driver as written:** `SPI timeout, 0 of 4 bytes (status 0xc0)`. The TX FIFO holds 3 and never
