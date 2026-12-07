@@ -5,7 +5,7 @@ reset gpp1-1, attention gpn0-0, report decoding from the chip's own report
 configuration (fallback: the Pixel 7 Pro S3908 layout). Addresses from ADT
 /tegu-touch. Needs the touch rails left on by the boot loader (no ACPM yet).
 Boot-args: tegutouch=0, tegutouchdelay=, tegutouchflip=, tegutouchblind=1,
-tegutouchcfg=0, tegutouchclk=0 (leave the CMU_HSI0 USI2 clock alone). See the file header.
+tegutouchcfg=0, tegutouchclk=0 (leave the CMU_HSI0 USI2 clock alone; default switches it to OSCCLK). See the file header.
 
 diff --git a/bsd/conf/files b/bsd/conf/files
 index 597a371..697b092 100644
@@ -21,10 +21,10 @@ index 597a371..697b092 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/tegu_touch_zuma.c b/bsd/dev/tegu_touch_zuma.c
 new file mode 100644
-index 0000000..e6084be
+index 0000000..0fe0d57
 --- /dev/null
 +++ b/bsd/dev/tegu_touch_zuma.c
-@@ -0,0 +1,818 @@
+@@ -0,0 +1,829 @@
 +/*
 + * caiman touchscreen (xnu patch 0102): the Synaptics S3908TG
 + * ("synaptics,tcm-spi", TouchComm v1) on the Exynos USI SPI controller at
@@ -261,7 +261,18 @@ index 0000000..e6084be
 +	uint32_t user = 0, mux = 0, div = 0, qch = 0;
 +
 +	if (cmu_user_va != 0) {
-+		user = cmu_force_on(cmu_user_va);
++		/*
++		 * Probe 2: USER read 0x10 (MUX_SEL, bit 4 = CLKCMU_HSI0_PERI from
++		 * CMU_TOP) and the gating bits did not stick; MUX/DIV read 0. The
++		 * CMU_TOP side is stopped and not in the stock CMU tables, so take
++		 * OSCCLK (24.576 MHz, always running) instead: MUX_SEL = 0, then
++		 * wait for BUSY (bit 16).
++		 */
++		user = rd(cmu_user_va);
++		wr(cmu_user_va, user & ~(1u << 4));
++		for (int i = 0; i < 1000 && (rd(cmu_user_va) & (1u << 16)); i++) {
++			delay(1);
++		}
 +	}
 +	if (cmu_mux_va != 0) {
 +		mux = cmu_force_on(cmu_mux_va);         /* source select left as found */
