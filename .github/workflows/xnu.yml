@@ -15,7 +15,7 @@ on:
         description: make -k (collect all compile errors in one run)
         default: "false"
   push:
-    paths: ["xnu/patches/**", ".github/workflows/xnu.yml"]
+    paths: ["xnu/patches/**", ".github/workflows/xnu.yml", "mkadt_caiman.py", "shim/**"]
 
 concurrency:
   group: caiman-xnu-${{ github.ref }}
@@ -87,28 +87,52 @@ jobs:
           path: k
       - name: Cross toolchain
         run: sudo apt-get update -q && sudo apt-get install -y -q gcc-aarch64-linux-gnu
-      - name: Shim + payload -> caiman boot image
+      - name: iPhone X /product node (repo secret D22AP_ADT_B64)
         env:
-          # Full iOS boot from the HFS+ root in userdata (ios-sweet's boot-args, one CPU first).
-          # ufsrw/rootrw: the root is writable (tegu_ufs still refuses writes outside userdata).
-          # panicreset=0 keeps a panic on screen.
-          CMDLINE: debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 tegusample=- tegufb_noconsole=1 tegufb_quiet=1 tegufb_status=0
+          D22AP_ADT_B64: ${{ secrets.D22AP_ADT_B64 }}
+        run: |
+          # research/d22ap.adt (the D22AP DeviceTree from the user's own IPSW) is not in git.
+          # Without its /product node SpringBoard crash-loops on the Apple logo (2026-11-14).
+          mkdir -p research
+          if [ -n "$D22AP_ADT_B64" ]; then
+            echo "$D22AP_ADT_B64" | base64 -d > research/d22ap.adt
+            echo "D22AP /product: from the secret ($(stat -c %s research/d22ap.adt) bytes)"
+          else
+            echo "::warning::secret D22AP_ADT_B64 not set: the image has no /product node and will stop at the Apple logo. Repack locally with research/d22ap.adt, or set the secret."
+          fi
+      - name: Shim + payloads -> caiman boot images (fast, safe)
+        env:
+          # Full iOS boot from the HFS+ root in userdata. ufsrw/rootrw: writable root.
+          # debug=0x4: no DB_KPRT (0x8), so kprintf is neither drawn nor paid for.
+          # teguiolog/teguscan/tegusample=-: the IOKit trace, crash heap scan and
+          # sampler are diagnostics that cost CPU on every boot.
+          COMMON: debug=0x4 serial=3 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 tegusample=- teguiolog=- teguscan=- tegufb_noconsole=1 tegufb_quiet=1 tegufb_status=0 tegufb_hz=60
         run: |
           K=$(ls k/kernel.development.* k/kernel.release.* 2>/dev/null | head -1)
           echo "kernel: $K"; test -n "$K"
           python3 -I mkadt_caiman.py caiman-hi.adt --highmem
-          python3 -I mkpayload.py "$K" caiman-hi.adt payload.bin \
-            --phys 0x880000000 --mem 0x380000000 \
-            --cmdline="$CMDLINE"
           # UFSINIT=1: the shim undoes ABL's UFS shutdown and does fDeviceInit before
           # the jump, leaving UTRLBA in ABL's DMA area for tegu_ufs (patch 0094).
           make -C shim CROSS=aarch64-linux-gnu- UFSINIT=1 QUIET=1 Image
-          python3 -I mkavbvariants.py shim/Image out --payload payload.bin
+          NOW=$(date +%s)
+          mkdir -p out
+          for v in fast safe; do
+            case $v in
+              fast) X="cpus=8 tegutouch=1" ;;     # 8 cores + touch
+              safe) X="cpus=1 tegutouch=0" ;;     # the old known-good CPU setup, no touch
+            esac
+            python3 -I mkpayload.py "$K" caiman-hi.adt payload-$v.bin \
+              --phys 0x880000000 --mem 0x380000000 \
+              --cmdline="$COMMON $X tegutime=$NOW"
+            python3 -I mkavbvariants.py shim/Image out-$v --payload payload-$v.bin
+            cp out-$v/a_fmt_avbnone.img out/caiman-$v.img
+          done
           cd out && sha256sum *.img > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: caiman-xnu-boot
           path: |
-            out/a_fmt_avbnone.img
+            out/caiman-fast.img
+            out/caiman-safe.img
             out/SHA256SUMS
           if-no-files-found: error

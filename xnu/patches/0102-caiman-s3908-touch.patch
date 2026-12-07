@@ -1,0 +1,805 @@
+caiman: Synaptics S3908TG touchscreen on USI20 SPI (TouchComm v1)
+
+bsd/dev/tegu_touch_zuma.c: PIO driver for the Exynos SPI at 0x111d0000,
+reset gpp1-1, attention gpn0-0, report decoding from the chip's own report
+configuration (fallback: the Pixel 7 Pro S3908 layout). Addresses from ADT
+/tegu-touch. Needs the touch rails left on by the boot loader (no ACPM yet).
+Boot-args: tegutouch=0, tegutouchdelay=, tegutouchflip=, tegutouchblind=1,
+tegutouchcfg=0. See the file header.
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 597a371..697b092 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@ bsd/dev/tegu_rpmh.c			standard
+ bsd/dev/tegu_spmi.c			standard
+ bsd/dev/tegu_usb.c			standard
+ bsd/dev/tegu_keys_zuma.c		standard
++bsd/dev/tegu_touch_zuma.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/tegu_touch_zuma.c b/bsd/dev/tegu_touch_zuma.c
+new file mode 100644
+index 0000000..b7c321c
+--- /dev/null
++++ b/bsd/dev/tegu_touch_zuma.c
+@@ -0,0 +1,757 @@
++/*
++ * caiman touchscreen (xnu patch 0102): the Synaptics S3908TG
++ * ("synaptics,tcm-spi", TouchComm v1) on the Exynos USI SPI controller at
++ * 0x111d0000 (USI20, in the HSI0 block), feeding tegu_hid_touch()
++ * (iokit/Kernel/arm/hid/TeguHID.cpp).
++ *
++ * Wiring, from the stock caiman MP overlay (dtbo entry 49, "ZUMA PRO CAIMAN
++ * MP") and the zumapro base DTB of CP4A.261205.008.B2; komodo's
++ * research/TOUCH-SPEC.md has the same for the Pixel 9 Pro XL:
++ *   SPI     spi@111D0000, "samsung,exynos-spi" (the s3c64xx register model,
++ *           64-byte FIFOs), mode 0, at most 10 MHz. Its clock comes from
++ *           CMU_HSI0 and there is no clock driver here: the rate is whatever
++ *           the boot loader left.
++ *   USI     mode register at sysreg_hsi0 0x11020000 + 0x101c (2 = SPI);
++ *           USI_CON / USI_OPTION at SPI + 0xc4 / 0xc8 (Linux exynos-usi.c, v2).
++ *   ATTN    gpn0-0 (pinctrl@15060000, bank 0), active low. Only read.
++ *   RESET   gpp1-1 (pinctrl@10840000, bank 1 at +0x20), active low.
++ *   Power   S2MPG14 LDO25M (1.8 V DVDD) and LDO4M (3.3 V AVDD), behind ACPM.
++ *           This driver cannot switch them: touch works only if the boot
++ *           loader left them on, as it does on the Pixel 7 Pro. If the chip
++ *           never answers, the log says so and the thread ends.
++ *
++ * Every address comes from the ADT node /tegu-touch (mkadt_caiman.py), so a
++ * board without the node gets a silent no-op:
++ *   spi       u32       physical base of the SPI block
++ *   usi-mode  u32       physical address of the USI mode register (0: leave)
++ *   attn      u32 pair  physical address of the bank's DAT register, pin
++ *   reset     u32 pair  physical address of the bank's CON register, pin
++ *   panel     u32 pair  panel width, height in pixels
++ *
++ * TouchComm v1, as in Synaptics' public synaptics_tcm driver: a message from
++ * the chip is {0xa5, code, length LE16}, then, as a "continued read",
++ * {0xa5, 0x03, payload, 0x5a}; a command is {code, length LE16, payload}.
++ * Touch reports (code 0x11) are decoded with the chip's own report
++ * configuration (command 0x25) the way synaptics_tcm_touch.c does; if that
++ * cannot be read, with the fixed layout seen on the Pixel 7 Pro's S3908
++ * (hackios-pixel7pro pixelboot/common/el2.c, MIT).
++ *
++ * Boot-args: tegutouch=0 off; tegutouchdelay=<s> (default 12) before the
++ * first register access; tegutouchflip= bit 0 mirrors x, bit 1 mirrors y,
++ * bit 2 swaps x and y; tegutouchblind=1 polls without trusting ATTN;
++ * tegutouchcfg=0 leaves the USI / SPI setup as the boot loader left it.
++ */
++#if defined(ARM64_BOARD_CONFIG_TEGU)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++#include <stdint.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void tegu_hid_touch(int finger, int down, int x, int y);
++extern void tegu_fb_panel_to_logical(int *x, int *y);
++void tegu_touch_zuma_start(void);
++
++/* s3c64xx / Exynos SPI, and the USI wrapper in the same page */
++#define SPI_CH_CFG      0x00u
++#define SPI_MODE_CFG    0x08u
++#define SPI_CS          0x0cu
++#define SPI_INT_EN      0x10u
++#define SPI_STATUS      0x14u
++#define SPI_TX          0x18u
++#define SPI_RX          0x1cu
++#define SPI_PACKET      0x20u
++#define SPI_PEND_CLR    0x24u
++#define SPI_SWAP        0x28u
++#define USI_CON         0xc4u
++#define USI_OPTION      0xc8u
++
++#define CH_TX_ON        (1u << 0)
++#define CH_RX_ON        (1u << 1)
++#define CH_SW_RST       (1u << 5)
++#define MODE_TRAILCNT   (0x3ffu << 19)
++#define CS_NSSOUT       (1u << 0)       /* 1: chip select inactive (high) */
++#define CS_AUTO         (1u << 1)
++#define ST_RX_LVL(v)    (((v) >> 15) & 0x1ffu)
++#define PACKET_EN       (1u << 16)
++#define USI_CON_RESET   (1u << 0)
++#define USI_OPT_CLKREQ  (1u << 1)
++#define USI_OPT_CLKSTOP (1u << 2)
++#define USI_MODE_SPI    0x2u
++#define USI_MODE_MASK   0x7u
++#define SPI_AHEAD       32u             /* bytes in flight, half the FIFO */
++
++/* TouchComm v1 */
++#define TCM_MARKER              0xa5u
++#define TCM_STATUS_OK           0x01u
++#define TCM_CONTINUED           0x03u
++#define TCM_REPORT_IDENTIFY     0x10u
++#define TCM_REPORT_TOUCH        0x11u
++#define TCM_CMD_DISABLE_REPORT  0x06u
++#define TCM_CMD_RUN_APP         0x14u
++#define TCM_CMD_APP_INFO        0x20u
++#define TCM_CMD_REPORT_CONFIG   0x25u
++#define TCM_MODE_APP            0x01u
++
++/* touch report configuration entries (synaptics_tcm_core.h) */
++#define CFG_END                 0u
++#define CFG_FOREACH_ACTIVE      1u
++#define CFG_FOREACH_OBJECT      2u
++#define CFG_FOREACH_END         3u
++#define CFG_PAD_TO_BYTE         4u
++#define CFG_OBJ_INDEX           6u
++#define CFG_OBJ_CLASS           7u
++#define CFG_OBJ_X               8u
++#define CFG_OBJ_Y               9u
++#define CFG_NUM_ACTIVE          24u
++
++#define TOUCH_SLOTS     10u     /* TEGU_TOUCH_FINGERS in TeguHID.cpp */
++#define TOUCH_MSG_MAX   512u
++
++struct touch_slot {
++	uint32_t down;
++	int      x, y;
++};
++
++static uintptr_t spi_va, usi_mode_va, attn_va, rst_va;
++static uint32_t attn_pin, rst_pin, panel_w, panel_h;
++static uint32_t touch_delay_s = 12, touch_flip, touch_blind, touch_cfg = 1;
++static uint32_t max_x, max_y, max_objects = TOUCH_SLOTS;
++static uint8_t report_cfg[256];
++static uint32_t report_cfg_len;
++static uint8_t msg_buf[TOUCH_MSG_MAX + 8];
++static uint8_t rep_buf[TOUCH_MSG_MAX];
++static struct touch_slot cur[TOUCH_SLOTS], prev[TOUCH_SLOTS];
++static uint32_t spi_timeouts, touch_logged;
++static volatile int touch_stop;
++
++static inline uint32_t
++rd(uintptr_t a)
++{
++	return *(volatile uint32_t *)a;
++}
++
++static inline void
++wr(uintptr_t a, uint32_t v)
++{
++	*(volatile uint32_t *)a = v;
++}
++
++static uintptr_t
++map_reg(uint32_t pa)
++{
++	vm_offset_t va = ml_io_map((vm_offset_t)(pa & ~0xfffu), 0x1000);
++	return va != 0 ? (uintptr_t)va + (pa & 0xfffu) : 0;
++}
++
++static uint64_t
++us_to_abs(uint32_t us)
++{
++	uint64_t t = 0;
++	nanoseconds_to_absolutetime((uint64_t)us * 1000ull, &t);
++	return t;
++}
++
++/* ---- GPIO ---- */
++
++static int
++attn_low(void)
++{
++	return ((rd(attn_va) >> attn_pin) & 1u) == 0;
++}
++
++static void
++rst_level(uint32_t high)
++{
++	uintptr_t dat = rst_va + 4;
++	uint32_t v = rd(dat);
++	wr(dat, high ? (v | (1u << rst_pin)) : (v & ~(1u << rst_pin)));
++}
++
++static void
++rst_as_output(void)
++{
++	uint32_t v = rd(rst_va);
++	v &= ~(0xfu << (4u * rst_pin));
++	wr(rst_va, v | (1u << (4u * rst_pin)));
++}
++
++/* ---- SPI (PIO) ---- */
++
++static void
++spi_select(uint32_t active)
++{
++	uint32_t v = rd(spi_va + SPI_CS) & ~CS_AUTO;
++	wr(spi_va + SPI_CS, active ? (v & ~CS_NSSOUT) : (v | CS_NSSOUT));
++}
++
++static void
++spi_flush(void)
++{
++	uint32_t ch = rd(spi_va + SPI_CH_CFG) & ~(CH_TX_ON | CH_RX_ON);
++	wr(spi_va + SPI_CH_CFG, ch | CH_SW_RST);
++	delay(1);
++	wr(spi_va + SPI_CH_CFG, ch & ~CH_SW_RST);
++}
++
++static void
++spi_setup(void)
++{
++	if (usi_mode_va != 0) {
++		uint32_t m = rd(usi_mode_va);
++		if ((m & USI_MODE_MASK) != USI_MODE_SPI) {
++			wr(usi_mode_va, (m & ~USI_MODE_MASK) | USI_MODE_SPI);
++		}
++	}
++	uint32_t opt = rd(spi_va + USI_OPTION);
++	wr(spi_va + USI_OPTION, (opt & ~USI_OPT_CLKSTOP) | USI_OPT_CLKREQ);
++	wr(spi_va + USI_CON, rd(spi_va + USI_CON) & ~USI_CON_RESET);
++	delay(10);
++	wr(spi_va + SPI_CS, CS_NSSOUT);         /* manual chip select, inactive */
++	wr(spi_va + SPI_INT_EN, 0);
++	wr(spi_va + SPI_PEND_CLR, 0x1fu);
++	wr(spi_va + SPI_PEND_CLR, 0);
++	wr(spi_va + SPI_SWAP, 0);
++	wr(spi_va + SPI_MODE_CFG, MODE_TRAILCNT); /* byte wide, no DMA */
++	wr(spi_va + SPI_CH_CFG, 0);             /* master, mode 0, channels off */
++	spi_flush();
++}
++
++/* One full-duplex transfer of n bytes, chip select held. 0, or -1 on a timeout. */
++static int
++spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t n)
++{
++	uint64_t deadline = mach_absolute_time() + us_to_abs(20000u + n * 20u);
++	uint32_t sent = 0, got = 0;
++
++	spi_flush();
++	wr(spi_va + SPI_PACKET, (n & 0xffffu) | PACKET_EN);
++	wr(spi_va + SPI_CH_CFG, (rd(spi_va + SPI_CH_CFG) & ~CH_SW_RST) | CH_TX_ON | CH_RX_ON);
++	spi_select(1);
++	while (got < n) {
++		uint32_t level = ST_RX_LVL(rd(spi_va + SPI_STATUS));
++		while (level > 0 && got < n) {
++			uint32_t v = rd(spi_va + SPI_RX);
++			if (rx != NULL) {
++				rx[got] = (uint8_t)(v & 0xffu);
++			}
++			got++;
++			level--;
++		}
++		while (sent < n && sent - got < SPI_AHEAD) {
++			wr(spi_va + SPI_TX, tx != NULL ? (uint32_t)tx[sent] : 0xffu);
++			sent++;
++		}
++		if (mach_absolute_time() > deadline) {
++			break;
++		}
++	}
++	spi_select(0);
++	wr(spi_va + SPI_CH_CFG, rd(spi_va + SPI_CH_CFG) & ~(CH_TX_ON | CH_RX_ON));
++	wr(spi_va + SPI_PACKET, 0);
++	if (got < n) {
++		if (spi_timeouts++ < 5) {
++			printf("TEGU TOUCH: SPI timeout, %u of %u bytes (status 0x%x)\n", got, n,
++			    rd(spi_va + SPI_STATUS));
++		}
++		return -1;
++	}
++	return 0;
++}
++
++/* ---- TouchComm v1 ---- */
++
++/* One message from the chip: its payload length (0 for none), or -1. */
++static int
++tcm_read(uint8_t *code, uint8_t *buf, uint32_t max)
++{
++	uint8_t head[4];
++
++	if (spi_xfer(NULL, head, 4) != 0 || head[0] != TCM_MARKER) {
++		return -1;
++	}
++	*code = head[1];
++	uint32_t len = (uint32_t)head[2] | ((uint32_t)head[3] << 8);
++	if (len == 0) {
++		return 0;
++	}
++	uint32_t take = len + 3u;               /* 0xa5 0x03, the payload, 0x5a */
++	if (take > sizeof(msg_buf)) {
++		take = sizeof(msg_buf);
++	}
++	if (spi_xfer(NULL, msg_buf, take) != 0 || msg_buf[0] != TCM_MARKER ||
++	    msg_buf[1] != TCM_CONTINUED) {
++		return -1;
++	}
++	uint32_t n = len < max ? len : max;
++	if (n > take - 2u) {
++		n = take - 2u;
++	}
++	memcpy(buf, msg_buf + 2, n);
++	return (int)n;
++}
++
++static void
++wait_attn(uint32_t us)
++{
++	uint64_t until = mach_absolute_time() + us_to_abs(us);
++	while (!touch_blind && !attn_low() && mach_absolute_time() < until) {
++		delay(500);
++	}
++}
++
++/* Send a command and return its OK reply's payload length, or -1. */
++static int
++tcm_command(uint8_t cmd, const uint8_t *payload, uint32_t n, uint8_t *resp, uint32_t max)
++{
++	uint8_t out[16];
++
++	if (n > sizeof(out) - 3u) {
++		return -1;
++	}
++	out[0] = cmd;
++	out[1] = (uint8_t)(n & 0xffu);
++	out[2] = (uint8_t)((n >> 8) & 0xffu);
++	for (uint32_t i = 0; i < n; i++) {
++		out[3 + i] = payload[i];
++	}
++	if (spi_xfer(out, NULL, 3u + n) != 0) {
++		return -1;
++	}
++	for (int tries = 0; tries < 40; tries++) {
++		uint8_t code = 0;
++		wait_attn(50000);
++		int got = tcm_read(&code, resp, max);
++		if (got >= 0 && code == TCM_STATUS_OK) {
++			return got;
++		}
++		if (got >= 0 && code > TCM_STATUS_OK && code < TCM_REPORT_IDENTIFY &&
++		    code != TCM_CONTINUED) {
++			printf("TEGU TOUCH: command 0x%x answered status 0x%x\n", cmd, code);
++			return -1;
++		}
++		if (got < 0 || code == 0) {
++			delay(2000);
++		}
++		/* else a report queued before the reply: read on */
++	}
++	printf("TEGU TOUCH: command 0x%x: no reply\n", cmd);
++	return -1;
++}
++
++/* ---- touch reports ---- */
++
++static uint32_t
++bits_at(const uint8_t *r, uint32_t nbits, uint32_t off, uint32_t bits)
++{
++	uint32_t v = 0;
++	for (uint32_t i = 0; i < bits && i < 32u; i++) {
++		uint32_t o = off + i;
++		if (o >= nbits) {
++			break;
++		}
++		if ((r[o >> 3] >> (o & 7u)) & 1u) {
++			v |= 1u << i;
++		}
++	}
++	return v;
++}
++
++static int
++class_is_touch(uint32_t c)
++{
++	return c == 1u || c == 2u || c == 3u || c == 5u;   /* finger, glove, stylus, small */
++}
++
++/* Decode a report with the chip's report configuration. 0 if it had positions. */
++static int
++parse_with_config(const uint8_t *r, uint32_t len)
++{
++	uint32_t nbits = len * 8u, off = 0, idx = 0, next = 0, obj = 0, done = 0;
++	uint32_t active = 0, have_active = 0, active_only = 0, saw_x = 0;
++	uint32_t cls[TOUCH_SLOTS], xs[TOUCH_SLOTS], ys[TOUCH_SLOTS];
++
++	bzero(cls, sizeof(cls));
++	bzero(xs, sizeof(xs));
++	bzero(ys, sizeof(ys));
++	while (idx < report_cfg_len) {
++		uint32_t code = report_cfg[idx++];
++		if (code == CFG_END) {
++			break;
++		}
++		if (code == CFG_FOREACH_ACTIVE || code == CFG_FOREACH_OBJECT) {
++			obj = 0;
++			done = 0;
++			next = idx;
++			active_only = code == CFG_FOREACH_ACTIVE;
++			if (active_only && have_active && active == 0) {
++				/* no objects: skip the loop body */
++				while (idx < report_cfg_len) {
++					uint32_t c = report_cfg[idx++];
++					if (c == CFG_FOREACH_END) {
++						break;
++					}
++					if (c > CFG_PAD_TO_BYTE) {
++						idx++;  /* its bit count */
++					}
++				}
++			}
++			continue;
++		}
++		if (code == CFG_FOREACH_END) {
++			if (active_only) {
++				done++;
++				if ((have_active && done < active) || (!have_active && off < nbits)) {
++					obj = done;
++					idx = next;
++				}
++			} else {
++				obj++;
++				if (obj < max_objects) {
++					idx = next;
++				}
++			}
++			continue;
++		}
++		if (code == CFG_PAD_TO_BYTE) {
++			off = (off + 7u) & ~7u;
++			continue;
++		}
++		if (idx >= report_cfg_len) {
++			break;
++		}
++		uint32_t bits = report_cfg[idx++];
++		if (off + bits > nbits) {
++			break;                  /* the report ends here */
++		}
++		uint32_t v = bits_at(r, nbits, off, bits);
++		off += bits;
++		switch (code) {
++		case CFG_OBJ_INDEX:
++			obj = v;
++			break;
++		case CFG_OBJ_CLASS:
++			if (obj < TOUCH_SLOTS) {
++				cls[obj] = v;
++			}
++			break;
++		case CFG_OBJ_X:
++			if (obj < TOUCH_SLOTS) {
++				xs[obj] = v;
++				saw_x = 1;
++			}
++			break;
++		case CFG_OBJ_Y:
++			if (obj < TOUCH_SLOTS) {
++				ys[obj] = v;
++			}
++			break;
++		case CFG_NUM_ACTIVE:
++			active = v;
++			have_active = 1;
++			break;
++		default:
++			break;
++		}
++	}
++	if (!saw_x && !(have_active && active == 0)) {
++		return -1;
++	}
++	for (uint32_t s = 0; s < TOUCH_SLOTS; s++) {
++		cur[s].down = class_is_touch(cls[s]) ? 1u : 0u;
++		cur[s].x = (int)xs[s];
++		cur[s].y = (int)ys[s];
++	}
++	return 0;
++}
++
++/* The layout the Pixel 7 Pro's S3908 sends: byte 10 objects, 12 bytes each from 11. */
++static void
++parse_fixed(const uint8_t *b, uint32_t n)
++{
++	if (n < 11) {
++		return;
++	}
++	for (uint32_t i = 0; i < b[10] && 11u + 12u * i + 5u <= n; i++) {
++		const uint8_t *o = b + 11u + 12u * i;
++		uint32_t slot = o[0] & 0xfu, c = (uint32_t)o[0] >> 4;
++		if (slot < TOUCH_SLOTS && class_is_touch(c)) {
++			cur[slot].down = 1;
++			cur[slot].x = (int)((uint32_t)o[1] | ((uint32_t)o[2] << 8));
++			cur[slot].y = (int)((uint32_t)o[3] | ((uint32_t)o[4] << 8));
++		}
++	}
++}
++
++/* chip coordinates -> panel pixels */
++static void
++to_panel(int *x, int *y)
++{
++	int64_t cx = *x, cy = *y;
++	int64_t mx = max_x, my = max_y;
++	if (touch_flip & 4u) {
++		int64_t t = cx;
++		cx = cy;
++		cy = t;
++		t = mx;
++		mx = my;
++		my = t;
++	}
++	if (mx > 0 && mx < 65535) {
++		cx = cx * panel_w / (mx + 1);
++	}
++	if (my > 0 && my < 65535) {
++		cy = cy * panel_h / (my + 1);
++	}
++	if (touch_flip & 1u) {
++		cx = (int64_t)panel_w - 1 - cx;
++	}
++	if (touch_flip & 2u) {
++		cy = (int64_t)panel_h - 1 - cy;
++	}
++	*x = (int)cx;
++	*y = (int)cy;
++}
++
++static void
++deliver(void)
++{
++	for (uint32_t s = 0; s < TOUCH_SLOTS; s++) {
++		if (cur[s].down) {
++			int x = cur[s].x, y = cur[s].y;
++			to_panel(&x, &y);
++			int px = x, py = y;
++			tegu_fb_panel_to_logical(&x, &y);
++			if (!prev[s].down && touch_logged < 20) {
++				touch_logged++;
++				printf("TEGU TOUCH: %u down, chip %d,%d panel %d,%d canvas %d,%d\n", s,
++				    cur[s].x, cur[s].y, px, py, x, y);
++			}
++			tegu_hid_touch((int)s, 1, x, y);
++			prev[s].down = 1;
++			prev[s].x = x;
++			prev[s].y = y;
++		} else if (prev[s].down) {
++			tegu_hid_touch((int)s, 0, prev[s].x, prev[s].y);
++			prev[s].down = 0;
++		}
++	}
++}
++
++/* ---- bring-up and the polling thread ---- */
++
++static void
++log_state(const char *when)
++{
++	printf("TEGU TOUCH: %s: usi-mode 0x%x USI_CON 0x%x OPT 0x%x CH 0x%x MODE 0x%x CS 0x%x ST 0x%x "
++	    "attn %u reset CON 0x%x DAT 0x%x\n", when,
++	    usi_mode_va ? rd(usi_mode_va) : 0u, rd(spi_va + USI_CON), rd(spi_va + USI_OPTION),
++	    rd(spi_va + SPI_CH_CFG), rd(spi_va + SPI_MODE_CFG), rd(spi_va + SPI_CS),
++	    rd(spi_va + SPI_STATUS), (rd(attn_va) >> attn_pin) & 1u, rd(rst_va), rd(rst_va + 4));
++}
++
++static void
++show_identify(const uint8_t *p, int n)
++{
++	char part[17];
++	uint32_t k;
++
++	for (k = 0; k < 16 && 2 + (int)k < n; k++) {
++		uint8_t c = p[2 + k];
++		if (c == 0) {
++			break;
++		}
++		part[k] = (c >= 32 && c < 127) ? (char)c : (char)'?';
++	}
++	part[k] = '\0';
++	printf("TEGU TOUCH: identify: protocol v%u, mode 0x%x, part \"%s\"\n",
++	    n > 0 ? p[0] : 0u, n > 1 ? p[1] : 0u, part);
++}
++
++/* 0 when the chip is up in its application firmware */
++static int
++bring_up(void)
++{
++	uint8_t code = 0;
++	int n;
++
++	log_state("as found");
++	if (touch_cfg) {
++		spi_setup();
++		log_state("set up");
++	}
++	rst_as_output();
++	rst_level(0);
++	delay(2000);                            /* synaptics,reset-active-ms */
++	rst_level(1);
++	delay(50000);                           /* synaptics,reset-delay-ms */
++	wait_attn(1000000);
++	if (!touch_blind && !attn_low()) {
++		printf("TEGU TOUCH: no attention after reset; reading anyway\n");
++	}
++	n = tcm_read(&code, rep_buf, sizeof(rep_buf));
++	if (n < 0) {
++		printf("TEGU TOUCH: chip silent after reset. Its rails (S2MPG14 LDO25M/LDO4M, "
++		    "behind ACPM) are probably off, or the SPI clock is gated. No touch.\n");
++		return -1;
++	}
++	if (!touch_blind && !attn_low() && code == 0) {
++		printf("TEGU TOUCH: the chip answers but attention looks idle; trusting reads\n");
++	}
++	if (code == TCM_REPORT_IDENTIFY) {
++		show_identify(rep_buf, n);
++		if (n > 1 && rep_buf[1] != TCM_MODE_APP) {
++			printf("TEGU TOUCH: not in application firmware, starting it\n");
++			(void)tcm_command(TCM_CMD_RUN_APP, NULL, 0, rep_buf, sizeof(rep_buf));
++		}
++	} else {
++		printf("TEGU TOUCH: first message code 0x%x, %d bytes\n", code, n);
++	}
++
++	n = tcm_command(TCM_CMD_APP_INFO, NULL, 0, rep_buf, sizeof(rep_buf));
++	if (n >= 38) {
++		max_x = (uint32_t)rep_buf[32] | ((uint32_t)rep_buf[33] << 8);
++		max_y = (uint32_t)rep_buf[34] | ((uint32_t)rep_buf[35] << 8);
++		max_objects = (uint32_t)rep_buf[36] | ((uint32_t)rep_buf[37] << 8);
++		if (max_objects == 0 || max_objects > 32) {
++			max_objects = TOUCH_SLOTS;
++		}
++	}
++	printf("TEGU TOUCH: app info %d bytes: max x %u y %u, %u objects\n", n, max_x, max_y,
++	    max_objects);
++
++	n = tcm_command(TCM_CMD_REPORT_CONFIG, NULL, 0, report_cfg, sizeof(report_cfg));
++	report_cfg_len = n > 0 ? (uint32_t)n : 0;
++	printf("TEGU TOUCH: report config %d bytes%s\n", n,
++	    report_cfg_len ? "" : " (using the fixed S3908 layout)");
++
++	uint8_t off = 0xc3;                     /* the big per-frame report; we only want 0x11 */
++	(void)tcm_command(TCM_CMD_DISABLE_REPORT, &off, 1, rep_buf, sizeof(rep_buf));
++	return 0;
++}
++
++static void
++touch_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t reports = 0, bad = 0, other = 0, in_row = 0;
++
++	delay((int)(touch_delay_s * 1000000u));
++	if (bring_up() != 0) {
++		return;
++	}
++	printf("TEGU TOUCH: polling%s\n", touch_blind ? " (blind)" : "");
++	while (!touch_stop) {
++		if (!touch_blind && !attn_low()) {
++			in_row = 0;
++			delay(4000);
++			continue;
++		}
++		uint8_t code = 0;
++		int n = tcm_read(&code, rep_buf, sizeof(rep_buf));
++		if (n < 0) {
++			if (bad++ < 5 || (bad % 1000) == 0) {
++				printf("TEGU TOUCH: bad message (%u so far)\n", bad);
++			}
++			delay(4000);
++			continue;
++		}
++		if (code == TCM_REPORT_TOUCH) {
++			bzero(cur, sizeof(cur));
++			if (report_cfg_len == 0 || parse_with_config(rep_buf, (uint32_t)n) != 0) {
++				bzero(cur, sizeof(cur));
++				parse_fixed(rep_buf, (uint32_t)n);
++			}
++			deliver();
++			if (reports++ == 0) {
++				printf("TEGU TOUCH: first touch report, %d bytes\n", n);
++			}
++		} else if (code == TCM_REPORT_IDENTIFY) {
++			printf("TEGU TOUCH: the chip reset itself\n");
++		} else if (code != 0 && other++ < 10) {
++			printf("TEGU TOUCH: message 0x%x, %d bytes\n", code, n);
++		}
++		/* blind polling, or attention stuck low: pace the reads */
++		if (touch_blind || code == 0 || ++in_row > 64) {
++			in_row = 0;
++			delay(8000);
++		}
++	}
++}
++
++static int
++dt_u32s(DTEntry node, const char *name, uint32_t *out, unsigned int count)
++{
++	void const *p = NULL;
++	unsigned int size = 0;
++
++	if (SecureDTGetProperty(node, name, &p, &size) != kSuccess || size < count * 4u) {
++		return -1;
++	}
++	memcpy(out, p, count * 4u);
++	return 0;
++}
++
++void
++tegu_touch_zuma_start(void)
++{
++	static int started;
++	DTEntry node;
++	uint32_t spi = 0, usi = 0, attn[2] = { 0, 0 }, rst[2] = { 0, 0 }, panel[2] = { 0, 0 };
++	uint32_t enabled = 1;
++	thread_t thread;
++
++	if (started) {
++		return;
++	}
++	started = 1;
++	if (SecureDTLookupEntry(NULL, "/tegu-touch", &node) != kSuccess) {
++		return;
++	}
++	(void)PE_parse_boot_argn("tegutouch", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("TEGU TOUCH: disabled (tegutouch=0)\n");
++		return;
++	}
++	if (dt_u32s(node, "spi", &spi, 1) != 0 || dt_u32s(node, "attn", attn, 2) != 0 ||
++	    dt_u32s(node, "reset", rst, 2) != 0 || dt_u32s(node, "panel", panel, 2) != 0) {
++		printf("TEGU TOUCH: /tegu-touch is incomplete\n");
++		return;
++	}
++	(void)dt_u32s(node, "usi-mode", &usi, 1);
++	(void)PE_parse_boot_argn("tegutouchdelay", &touch_delay_s, sizeof(touch_delay_s));
++	(void)PE_parse_boot_argn("tegutouchflip", &touch_flip, sizeof(touch_flip));
++	(void)PE_parse_boot_argn("tegutouchblind", &touch_blind, sizeof(touch_blind));
++	(void)PE_parse_boot_argn("tegutouchcfg", &touch_cfg, sizeof(touch_cfg));
++	if (touch_delay_s > 600) {
++		touch_delay_s = 600;
++	}
++	attn_pin = attn[1] & 31u;
++	rst_pin = rst[1] & 7u;
++	panel_w = panel[0];
++	panel_h = panel[1];
++	spi_va = map_reg(spi);
++	usi_mode_va = usi != 0 ? map_reg(usi) : 0;
++	attn_va = map_reg(attn[0]);
++	rst_va = map_reg(rst[0]);
++	if (spi_va == 0 || attn_va == 0 || rst_va == 0 || (usi != 0 && usi_mode_va == 0) ||
++	    panel_w == 0 || panel_h == 0) {
++		printf("TEGU TOUCH: mapping failed\n");
++		return;
++	}
++	printf("TEGU TOUCH: S3908 on SPI 0x%x, attn 0x%x/%u, reset 0x%x/%u, panel %ux%u, "
++	    "first access in %u s\n", spi, attn[0], attn_pin, rst[0], rst_pin, panel_w, panel_h,
++	    touch_delay_s);
++	if (kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("TEGU TOUCH: kernel_thread_start failed\n");
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_TEGU */
+diff --git a/bsd/dev/tegu_ufs.c b/bsd/dev/tegu_ufs.c
+index 73a5354..29d2a02 100644
+--- a/bsd/dev/tegu_ufs.c
++++ b/bsd/dev/tegu_ufs.c
+@@ -55,6 +55,7 @@ extern void tegu_keys_init(void);
+ extern void tegu_touch_init(void);
+ extern void tegu_usb_probe(void);
+ extern void tegu_keys_zuma_start(void);
++extern void tegu_touch_zuma_start(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -804,6 +805,8 @@ tegu_ufs_init(void)
+ 	}
+ 	/* caiman: GPIO power/volume keys (bsd/dev/tegu_keys_zuma.c, ADT /tegu-keys) */
+ 	tegu_keys_zuma_start();
++	/* caiman: S3908 touchscreen on USI20 SPI (bsd/dev/tegu_touch_zuma.c, ADT /tegu-touch) */
++	tegu_touch_zuma_start();
+ 	return 0;
+ }
+ 

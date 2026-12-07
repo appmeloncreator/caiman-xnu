@@ -1,0 +1,339 @@
+caiman: full-screen 60 Hz display, no kprintf over the GUI, touch in canvas units
+
+1. TeguFramebuffer: the iPhone X canvas (1125x2436) is scaled to fill the
+   1280x2856 panel (fit width: 1280x2772, 42 px bars) instead of a 1:1 copy
+   with 77/210 px bars. Nearest neighbour through lookup tables, one cached
+   row per canvas row. tegufb_scale=0 restores the 1:1 copy.
+2. tegufb_hz now defaults to 60 (was 10: the screen ran at 10 fps).
+3. pe_serial fbcon: kprintf (debug=0x8) bypassed _cnputs and kept drawing
+   log text over iOS even with tegufb_quiet=1. It honours the mute now;
+   a panic still draws.
+4. tegu_fb_panel_to_logical(): panel pixel -> canvas pixel, for touch.
+   TeguHIDTouch takes canvas coordinates (the Redmi 1080x2406 offsets are gone).
+
+diff --git a/iokit/Kernel/arm/TeguFramebuffer.cpp b/iokit/Kernel/arm/TeguFramebuffer.cpp
+index afb7d0e..7374396 100644
+--- a/iokit/Kernel/arm/TeguFramebuffer.cpp
++++ b/iokit/Kernel/arm/TeguFramebuffer.cpp
+@@ -136,6 +136,17 @@ public:
+ 	void          noteCrash(const char *line);
+ 	void          drawStatus(void);
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
++	/* caiman (0101): the presented canvas scaled to fill the panel */
++	bool          fScaled;        /* boot-arg tegufb_scale (default 1) */
++	uint32_t      fDispW, fDispH; /* scaled canvas size on the panel */
++	uint32_t      fLeft, fTop;    /* its origin on the panel */
++	uint16_t     *fXMap;          /* panel column -> canvas x, fDispW entries */
++	uint16_t     *fYMap;          /* panel row -> canvas y, fDispH entries */
++	uint32_t     *fRow;           /* one scaled row, built in cached memory */
++	bool          fBordersClean;  /* the bars around the canvas are black */
++	void          presentScaled(TeguSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy,
++	    int32_t w, int32_t h);
++	void          clearBorders(void);
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+@@ -146,6 +157,8 @@ public:
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+ 
++static AppleCLCD *gTeguCLCD;           /* the one panel, for tegu_fb_panel_to_logical() */
++
+ class IOMobileFramebufferUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
+ 
+@@ -199,6 +212,43 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	/*
++	 * caiman (0101): 1125x2436 copied 1:1 into the middle of the 1280x2856
++	 * panel left 77 px bars at the sides and 210 px at the top and bottom.
++	 * Scale it up to fill the panel instead, keeping the aspect ratio (fit
++	 * the width: 1280x2772, 42 px bars top and bottom). Nearest neighbour,
++	 * through per-column / per-row lookup tables. tegufb_scale=0: old 1:1.
++	 */
++	uint32_t scale = 1;
++	PE_parse_boot_argn("tegufb_scale", &scale, sizeof(scale));
++	fScaled = !native && scale != 0 && (fWidth != fLogicalW || fHeight != fLogicalH);
++	if (fScaled) {
++		if ((uint64_t)fLogicalH * fWidth <= (uint64_t)fHeight * fLogicalW) {
++			fDispW = fWidth;        /* panel relatively taller: fit the width */
++			fDispH = (uint32_t)(((uint64_t)fLogicalH * fWidth + fLogicalW / 2) / fLogicalW);
++		} else {
++			fDispH = fHeight;       /* panel relatively wider: fit the height */
++			fDispW = (uint32_t)(((uint64_t)fLogicalW * fHeight + fLogicalH / 2) / fLogicalH);
++		}
++		fDispW = fDispW > fWidth ? fWidth : fDispW;
++		fDispH = fDispH > fHeight ? fHeight : fDispH;
++		fLeft = (fWidth - fDispW) / 2;
++		fTop = (fHeight - fDispH) / 2;
++		fXMap = (uint16_t *)IOMallocData(fDispW * sizeof(uint16_t));
++		fYMap = (uint16_t *)IOMallocData(fDispH * sizeof(uint16_t));
++		fRow = (uint32_t *)IOMallocData(fDispW * sizeof(uint32_t));
++		if (fXMap == NULL || fYMap == NULL || fRow == NULL) {
++			IOLog("TEGU FB: no memory for scaling, presenting 1:1\n");
++			fScaled = false;
++		} else {
++			for (uint32_t c = 0; c < fDispW; c++) {
++				fXMap[c] = (uint16_t)(((uint64_t)c * fLogicalW) / fDispW);
++			}
++			for (uint32_t r = 0; r < fDispH; r++) {
++				fYMap[r] = (uint16_t)(((uint64_t)r * fLogicalH) / fDispH);
++			}
++		}
++	}
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = tegu_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, TEGU_FB_FORMAT_BGRA);
+@@ -215,7 +265,9 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("TEGU FB: no vsync timer\n");
+ 		return false;
+ 	}
+-	uint32_t hz = 10;
++	/* caiman (0101): 60 Hz by default (was 10: the screen ran at 10 fps). With
++	 * eight cores the copy no longer starves the CPU renderer. */
++	uint32_t hz = 60;
+ 	PE_parse_boot_argn("tegufb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	uint32_t status = 1;
+@@ -229,12 +281,46 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	gTeguCLCD = this;
+ 	registerService();
+ 	IOLog("TEGU FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
++	if (fScaled) {
++		IOLog("TEGU FB: scaled to %ux%u at %u,%u, %u Hz\n", fDispW, fDispH, fLeft, fTop,
++		    60 / fFlushTicks);
++	}
+ 	return true;
+ }
+ 
++/*
++ * caiman (0101): panel pixel -> presented-canvas pixel, the inverse of the
++ * scaling in present(). For touch drivers (bsd/dev/tegu_touch_zuma.c), so a
++ * finger lands where the image is. Before the framebuffer starts, the
++ * coordinates are left as they are.
++ */
++extern "C" void tegu_fb_panel_to_logical(int *x, int *y);
++
++void
++tegu_fb_panel_to_logical(int *x, int *y)
++{
++	AppleCLCD *fb = gTeguCLCD;
++	if (fb == NULL) {
++		return;
++	}
++	int64_t lx, ly;
++	if (fb->fScaled) {
++		lx = ((int64_t)*x - fb->fLeft) * fb->fLogicalW / fb->fDispW;
++		ly = ((int64_t)*y - fb->fTop) * fb->fLogicalH / fb->fDispH;
++	} else {
++		lx = (int64_t)*x + fb->fOffX;
++		ly = (int64_t)*y + fb->fOffY;
++	}
++	lx = lx < 0 ? 0 : (lx >= fb->fLogicalW ? fb->fLogicalW - 1 : lx);
++	ly = ly < 0 ? 0 : (ly >= fb->fLogicalH ? fb->fLogicalH - 1 : ly);
++	*x = (int)lx;
++	*y = (int)ly;
++}
++
+ void
+ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ {
+@@ -390,6 +476,34 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
+ 		}
++		if (fScaled) {
++			/* caiman (0101): clip on the canvas, then scale onto the panel. */
++			if (w > (int32_t)s->width - sx) {
++				w = (int32_t)s->width - sx;
++			}
++			if (h > (int32_t)s->height - sy) {
++				h = (int32_t)s->height - sy;
++			}
++			if (w > (int32_t)fLogicalW - dx) {
++				w = (int32_t)fLogicalW - dx;
++			}
++			if (h > (int32_t)fLogicalH - dy) {
++				h = (int32_t)fLogicalH - dy;
++			}
++			uint64_t end = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
++			    (uint64_t)(sx + w) * 4;
++			if (layer == 0) {
++				fLastId = id;
++				fLastW = s->width;
++				fLastH = s->height;
++			}
++			if (src != 0 && bpe == 4 && w > 0 && h > 0 && s->elementWidth == 1 &&
++			    s->elementHeight == 1 && s->memory != NULL && end <= s->memory->getLength()) {
++				presentScaled(s, sx, sy, dx, dy, w, h);
++			}
++			s->release();
++			continue;
++		}
+ 		/* Logical (presented) display coordinates -> panel coordinates. */
+ 		dx -= fOffX;
+ 		dy -= fOffY;
+@@ -436,9 +550,74 @@ AppleCLCD::present(const uint8_t *rec)
+ 		s->release();
+ 	}
+ 	fPresents++;
++	if (fScaled && !fBordersClean) {
++		clearBorders();
++	}
+ 	if (fOverlay) {
+ 		drawStatus();
++		fBordersClean = false;  /* the band covers the top bar */
++	}
++}
++
++/*
++ * caiman (0101): copy canvas rect (dx,dy,w,h), taken from surface pixel
++ * (sx,sy), onto the panel scaled by fDispW/fLogicalW. Each needed panel row
++ * is built in fRow (cached memory) and written to the write-combined panel
++ * with one memcpy; consecutive panel rows that show the same canvas row
++ * reuse the built row. Only the columns and rows the rect covers are touched.
++ */
++void
++AppleCLCD::presentScaled(TeguSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy,
++    int32_t w, int32_t h)
++{
++	/* first panel column/row whose canvas coordinate is >= v: ceil(v * disp / logical) */
++	uint32_t c0 = (uint32_t)(((uint64_t)dx * fDispW + fLogicalW - 1) / fLogicalW);
++	uint32_t c1 = (uint32_t)(((uint64_t)(dx + w) * fDispW + fLogicalW - 1) / fLogicalW);
++	uint32_t r0 = (uint32_t)(((uint64_t)dy * fDispH + fLogicalH - 1) / fLogicalH);
++	uint32_t r1 = (uint32_t)(((uint64_t)(dy + h) * fDispH + fLogicalH - 1) / fLogicalH);
++	c1 = c1 > fDispW ? fDispW : c1;
++	r1 = r1 > fDispH ? fDispH : r1;
++	if (c0 >= c1 || r0 >= r1) {
++		return;
++	}
++	uintptr_t base = s->kernelAddress() + s->offset;
++	uint32_t n = c1 - c0;
++	int32_t built = -1;
++	for (uint32_t r = r0; r < r1; r++) {
++		int32_t ly = (int32_t)fYMap[r];
++		if (ly != built) {
++			const uint32_t *srow = (const uint32_t *)(base +
++			    (uint64_t)(sy + ly - dy) * s->bytesPerRow) + (sx - dx);
++			for (uint32_t c = c0; c < c1; c++) {
++				fRow[c - c0] = srow[fXMap[c]];
++			}
++			built = ly;
++		}
++		memcpy((void *)(fPixels + (uint64_t)(fTop + r) * fRowBytes + (uint64_t)(fLeft + c0) * 4),
++		    fRow, (size_t)n * 4);
++	}
++}
++
++/* caiman (0101): black bars around the scaled canvas (the console drew there). */
++void
++AppleCLCD::clearBorders(void)
++{
++	for (uint32_t y = 0; y < fHeight; y++) {
++		volatile uint32_t *row = (volatile uint32_t *)(fPixels + (uint64_t)y * fRowBytes);
++		if (y < fTop || y >= fTop + fDispH) {
++			for (uint32_t x = 0; x < fWidth; x++) {
++				row[x] = 0xff000000u;
++			}
++		} else {
++			for (uint32_t x = 0; x < fLeft; x++) {
++				row[x] = 0xff000000u;
++			}
++			for (uint32_t x = fLeft + fDispW; x < fWidth; x++) {
++				row[x] = 0xff000000u;
++			}
++		}
+ 	}
++	fBordersClean = true;
+ }
+ 
+ /*
+diff --git a/iokit/Kernel/arm/hid/TeguHID.cpp b/iokit/Kernel/arm/hid/TeguHID.cpp
+index 70791c2..15a03a3 100644
+--- a/iokit/Kernel/arm/hid/TeguHID.cpp
++++ b/iokit/Kernel/arm/hid/TeguHID.cpp
+@@ -432,12 +432,16 @@ TeguHIDTouch::start(IOService *provider)
+ 	if (!fLock || !IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
+-	int native = 0;
+-	PE_parse_boot_argn("tegufb_native", &native, sizeof(native));
+-	fLogicalW = native ? 1080 : 1125;
+-	fLogicalH = native ? 2406 : 2436;
+-	fOffX = (fLogicalW - 1080) / 2;
+-	fOffY = (fLogicalH - 2406) / 2;
++	/*
++	 * caiman (0101): touch() now takes coordinates on the presented
++	 * 1125x2436 canvas (the driver maps panel pixels with
++	 * tegu_fb_panel_to_logical(), which knows the panel scaling). The
++	 * Redmi's fixed 1080x2406 panel offsets are gone.
++	 */
++	fLogicalW = 1125;
++	fLogicalH = 2436;
++	fOffX = 0;
++	fOffY = 0;
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+@@ -458,8 +462,8 @@ TeguHIDTouch::touch(int finger, bool down, int x, int y)
+ 	if (finger < 0 || finger >= TEGU_TOUCH_FINGERS) {
+ 		return;
+ 	}
+-	x = x < 0 ? 0 : (x > 1079 ? 1079 : x);
+-	y = y < 0 ? 0 : (y > 2399 ? 2399 : y);
++	x = x < 0 ? 0 : (x >= fLogicalW ? fLogicalW - 1 : x);
++	y = y < 0 ? 0 : (y >= fLogicalH ? fLogicalH - 1 : y);
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+@@ -472,8 +476,8 @@ TeguHIDTouch::touch(int finger, bool down, int x, int y)
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < TEGU_TOUCH_EDGE_PX || x > 1079 - TEGU_TOUCH_EDGE_PX ||
+-		    y < TEGU_TOUCH_EDGE_PX || y > 2399 - TEGU_TOUCH_EDGE_PX;
++		fEdge[finger] = x < TEGU_TOUCH_EDGE_PX || x > fLogicalW - 1 - TEGU_TOUCH_EDGE_PX ||
++		    y < TEGU_TOUCH_EDGE_PX || y > fLogicalH - 1 - TEGU_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
+diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
+index 183ab2a..350dece 100644
+--- a/pexpert/arm/pe_serial.c
++++ b/pexpert/arm/pe_serial.c
+@@ -758,9 +758,29 @@ fbcon_transmit_ready(void)
+ 	return 1;
+ }
+ 
++/*
++ * caiman (0101): kprintf reaches this device without passing _cnputs, so
++ * tegufb_quiet / tegufb_noconsole did not silence it: with debug=0x8 every
++ * kprintf was still drawn over iOS. Honour the same mute here; a panic
++ * still draws.
++ */
++#if defined(ARM64_BOARD_CONFIG_TEGU)
++extern int tegu_console_muted;          /* osfmk/console/serial_console.c */
++static int fbcon_quiet = -1;
++#endif
++
+ static void
+ fbcon_transmit_data(uint8_t c)
+ {
++#if defined(ARM64_BOARD_CONFIG_TEGU)
++	if (fbcon_quiet < 0) {
++		int q = 0;
++		fbcon_quiet = (PE_parse_boot_argn("tegufb_quiet", &q, sizeof(q)) && q != 0) ? 1 : 0;
++	}
++	if ((fbcon_quiet || tegu_console_muted) && !panic_active()) {
++		return;
++	}
++#endif
+ 	if (c == '\r') {
+ 		fbcon_col = 0;
+ 		return;

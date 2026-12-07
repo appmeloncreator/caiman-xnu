@@ -258,6 +258,21 @@ def build(qemu=False, highmem=False, seed=None):
         ('active-low', u32(1)),
     ])
 
+    # caiman touchscreen for bsd/dev/tegu_touch_zuma.c (xnu patch 0102).
+    # Stock caiman MP dtbo (entry 49) + zumapro base DTB (CP4A.261205.008.B2):
+    # Synaptics S3908TG on spi@111D0000 (USI20, sysreg_hsi0 0x11020000 +
+    # usi-offset 0x101c), attention gpn0-0 (pinctrl@15060000 bank 0, DAT +4),
+    # reset gpp1-1 (pinctrl@10840000 bank 1 = +0x20, CON). Bank offsets are
+    # 0x20 * DT order, which matches the keys (gpa4 +0x80, gpa6 +0xa0).
+    touch = node('tegu-touch', [
+        ph(),
+        ('spi', u32(0x111d0000)),
+        ('usi-mode', u32(0x11020000 + 0x101c)),
+        ('attn', struct.pack('<2I', 0x15060000 + 4, 0)),
+        ('reset', struct.pack('<2I', 0x10840000 + 0x20, 1)),
+        ('panel', struct.pack('<2I', FB_W, FB_H)),
+    ])
+
     defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
 
     buttons = node('buttons', [
@@ -279,7 +294,7 @@ def build(qemu=False, highmem=False, seed=None):
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs, keys]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs, keys, touch]))
 
 
 if __name__ == '__main__':
