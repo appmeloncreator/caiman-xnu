@@ -79,8 +79,10 @@ def wallpapers(R):
                 heic += 1
                 png = p[:-5] + '.png'
                 if not os.path.exists(png):
-                    r = subprocess.run(['/usr/bin/sips', '-s', 'format', 'png', p, '--out', png],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    # macOS: sips. Linux: heif-convert (libheif-examples).
+                    cmd = (['/usr/bin/sips', '-s', 'format', 'png', p, '--out', png]
+                           if os.path.exists('/usr/bin/sips') else ['heif-convert', p, png])
+                    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     if r.returncode == 0 and os.path.exists(png):
                         st = os.stat(p)
                         os.chown(png, st.st_uid, st.st_gid)
