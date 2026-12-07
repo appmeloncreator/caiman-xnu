@@ -87,19 +87,9 @@ jobs:
           path: k
       - name: Cross toolchain
         run: sudo apt-get update -q && sudo apt-get install -y -q gcc-aarch64-linux-gnu
-      - name: iPhone X /product node (repo secret D22AP_ADT_B64)
-        env:
-          D22AP_ADT_B64: ${{ secrets.D22AP_ADT_B64 }}
-        run: |
-          # research/d22ap.adt (the D22AP DeviceTree from the user's own IPSW) is not in git.
-          # Without its /product node SpringBoard crash-loops on the Apple logo (2026-11-14).
-          mkdir -p research
-          if [ -n "$D22AP_ADT_B64" ]; then
-            echo "$D22AP_ADT_B64" | base64 -d > research/d22ap.adt
-            echo "D22AP /product: from the secret ($(stat -c %s research/d22ap.adt) bytes)"
-          else
-            echo "::warning::secret D22AP_ADT_B64 not set: the image has no /product node and will stop at the Apple logo. Repack locally with research/d22ap.adt, or set the secret."
-          fi
+      # No Apple software on GitHub: these images have no /product node (iPhone X
+      # identity from DeviceTree.d22ap.im4p), so they stop at the Apple logo. The
+      # bootable image is repacked locally with research/d22ap.adt.
       - name: Shim + payloads -> caiman boot images (fast, safe)
         env:
           # Full iOS boot from the HFS+ root in userdata. ufsrw/rootrw: writable root.
