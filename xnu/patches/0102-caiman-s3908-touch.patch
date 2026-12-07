@@ -5,7 +5,7 @@ reset gpp1-1, attention gpn0-0, report decoding from the chip's own report
 configuration (fallback: the Pixel 7 Pro S3908 layout). Addresses from ADT
 /tegu-touch. Needs the touch rails left on by the boot loader (no ACPM yet).
 Boot-args: tegutouch=0, tegutouchdelay=, tegutouchflip=, tegutouchblind=1,
-tegutouchcfg=0. See the file header.
+tegutouchcfg=0, tegutouchclk=0 (leave the CMU_HSI0 USI2 clock alone). See the file header.
 
 diff --git a/bsd/conf/files b/bsd/conf/files
 index 597a371..697b092 100644
@@ -21,10 +21,10 @@ index 597a371..697b092 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/tegu_touch_zuma.c b/bsd/dev/tegu_touch_zuma.c
 new file mode 100644
-index 0000000..b7c321c
+index 0000000..e6084be
 --- /dev/null
 +++ b/bsd/dev/tegu_touch_zuma.c
-@@ -0,0 +1,757 @@
+@@ -0,0 +1,818 @@
 +/*
 + * caiman touchscreen (xnu patch 0102): the Synaptics S3908TG
 + * ("synaptics,tcm-spi", TouchComm v1) on the Exynos USI SPI controller at
@@ -147,6 +147,24 @@ index 0000000..b7c321c
 +	int      x, y;
 +};
 +
++/*
++ * CMU_HSI0 controls of USI2_HSI0 (the touch SPI), from the stock cmupmucal.ko
++ * tables: CLK_CON_MUX_MUX_CLK_HSI0_USI2 0x1100101c, CLK_CON_DIV_DIV_CLK_HSI0_USI2
++ * 0x1100181c, QCH_CON_USI2_HSI0_QCH 0x110030cc, PLL_CON0_MUX_CLKCMU_HSI0_PERI_USER
++ * 0x11000680. Their gating fields are bits 20 (manual), 21 (manual clock value)
++ * and 28 (hardware auto-gating). Probe 1 (2026-12-06) showed the boot loader
++ * leaves this clock stopped: "SPI timeout, 0 of 4 bytes (status 0xc0)", the
++ * TX FIFO never drained.
++ */
++#define CMU_MANUAL      (1u << 20)
++#define CMU_CG_ON       (1u << 21)
++#define CMU_HWACG       (1u << 28)
++#define QCH_ENABLE      (1u << 0)
++#define QCH_CLOCK_REQ   (1u << 1)
++#define QCH_IGNORE_PM   (1u << 2)
++static uintptr_t cmu_mux_va, cmu_div_va, cmu_qch_va, cmu_user_va;
++static uint32_t touch_clk = 1;
++
 +static uintptr_t spi_va, usi_mode_va, attn_va, rst_va;
 +static uint32_t attn_pin, rst_pin, panel_w, panel_h;
 +static uint32_t touch_delay_s = 12, touch_flip, touch_blind, touch_cfg = 1;
@@ -226,6 +244,39 @@ index 0000000..b7c321c
 +	wr(spi_va + SPI_CH_CFG, ch | CH_SW_RST);
 +	delay(1);
 +	wr(spi_va + SPI_CH_CFG, ch & ~CH_SW_RST);
++}
++
++static uint32_t
++cmu_force_on(uintptr_t va)
++{
++	uint32_t v = rd(va);
++	wr(va, (v & ~CMU_HWACG) | CMU_MANUAL | CMU_CG_ON);
++	return v;
++}
++
++/* Start the USI2_HSI0 clock: manual-on, Q-channel bypassed, OSCCLK / 1. */
++static void
++clk_setup(void)
++{
++	uint32_t user = 0, mux = 0, div = 0, qch = 0;
++
++	if (cmu_user_va != 0) {
++		user = cmu_force_on(cmu_user_va);
++	}
++	if (cmu_mux_va != 0) {
++		mux = cmu_force_on(cmu_mux_va);         /* source select left as found */
++	}
++	if (cmu_div_va != 0) {
++		div = cmu_force_on(cmu_div_va);         /* ratio left as found */
++	}
++	if (cmu_qch_va != 0) {
++		qch = rd(cmu_qch_va);
++		wr(cmu_qch_va, (qch & ~QCH_ENABLE) | QCH_CLOCK_REQ | QCH_IGNORE_PM);
++	}
++	delay(100);
++	printf("TEGU TOUCH: clock USER 0x%x->0x%x MUX 0x%x->0x%x DIV 0x%x->0x%x QCH 0x%x->0x%x\n",
++	    user, cmu_user_va ? rd(cmu_user_va) : 0u, mux, cmu_mux_va ? rd(cmu_mux_va) : 0u,
++	    div, cmu_div_va ? rd(cmu_div_va) : 0u, qch, cmu_qch_va ? rd(cmu_qch_va) : 0u);
 +}
 +
 +static void
@@ -610,6 +661,9 @@ index 0000000..b7c321c
 +	int n;
 +
 +	log_state("as found");
++	if (touch_clk) {
++		clk_setup();
++	}
 +	if (touch_cfg) {
 +		spi_setup();
 +		log_state("set up");
@@ -731,6 +785,7 @@ index 0000000..b7c321c
 +	static int started;
 +	DTEntry node;
 +	uint32_t spi = 0, usi = 0, attn[2] = { 0, 0 }, rst[2] = { 0, 0 }, panel[2] = { 0, 0 };
++	uint32_t cmu[4] = { 0, 0, 0, 0 };       /* mux, div, qch, user mux (0: leave) */
 +	uint32_t enabled = 1;
 +	thread_t thread;
 +
@@ -752,6 +807,12 @@ index 0000000..b7c321c
 +		return;
 +	}
 +	(void)dt_u32s(node, "usi-mode", &usi, 1);
++	(void)dt_u32s(node, "cmu", cmu, 4);
++	(void)PE_parse_boot_argn("tegutouchclk", &touch_clk, sizeof(touch_clk));
++	cmu_mux_va = cmu[0] ? map_reg(cmu[0]) : 0;
++	cmu_div_va = cmu[1] ? map_reg(cmu[1]) : 0;
++	cmu_qch_va = cmu[2] ? map_reg(cmu[2]) : 0;
++	cmu_user_va = cmu[3] ? map_reg(cmu[3]) : 0;
 +	(void)PE_parse_boot_argn("tegutouchdelay", &touch_delay_s, sizeof(touch_delay_s));
 +	(void)PE_parse_boot_argn("tegutouchflip", &touch_flip, sizeof(touch_flip));
 +	(void)PE_parse_boot_argn("tegutouchblind", &touch_blind, sizeof(touch_blind));

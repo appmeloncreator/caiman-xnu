@@ -271,6 +271,11 @@ def build(qemu=False, highmem=False, seed=None):
         ('attn', struct.pack('<2I', 0x15060000 + 4, 0)),
         ('reset', struct.pack('<2I', 0x10840000 + 0x20, 1)),
         ('panel', struct.pack('<2I', FB_W, FB_H)),
+        # CMU_HSI0 (0x11000000) controls of the USI2 clock, from the stock
+        # cmupmucal.ko tables: MUX_CLK_HSI0_USI2, DIV_CLK_HSI0_USI2,
+        # QCH_CON_USI2_HSI0_QCH, PLL_CON0_MUX_CLKCMU_HSI0_PERI_USER.
+        # Probe 1 found this clock stopped (SPI TX FIFO never drained).
+        ('cmu', struct.pack('<4I', 0x1100101c, 0x1100181c, 0x110030cc, 0x11000680)),
     ])
 
     defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
