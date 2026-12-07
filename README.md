@@ -187,4 +187,4 @@ wrong screen size, low fps. Causes found in the code and the fixes:
   Pixel 7 Pro port's Mali-G710 + panfrost work for the route).
 
 CI now builds `caiman-fast.img` (cpus=8, touch) and `caiman-safe.img` (cpus=1, touch off). The
-`/product` node needs `research/d22ap.adt`; CI reads it from the repo secret `D22AP_ADT_B64`.
+`/product` node needs `research/d22ap.adt`, packed locally only (no Apple software on GitHub); the CI images lack it.
