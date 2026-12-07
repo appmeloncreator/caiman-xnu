@@ -188,3 +188,27 @@ wrong screen size, low fps. Causes found in the code and the fixes:
 
 CI now builds `caiman-fast.img` (cpus=8, touch) and `caiman-safe.img` (cpus=1, touch off). The
 `/product` node needs `research/d22ap.adt`, packed locally only (no Apple software on GitHub); the CI images lack it.
+
+### BLOCKER (2026-12-07): touch SPI has no clock. 3 attempts, parked
+RAM-only probes (`fastboot boot`, read-only cmdline, `tegutouchdelay=3`) on the phone:
+1. **Probe 1, driver as written:** `SPI timeout, 0 of 4 bytes (status 0xc0)`. The TX FIFO holds 3 and never
+   drains, RX 0, so the SPI bit clock isn't running. The keys still started.
+2. **Probe 2, ungate USI2 in CMU_HSI0** (MUX 0x1100101c, DIV 0x1100181c, QCH 0x110030cc, USER
+   0x11000680, from the stock `cmupmucal.ko` register table at .data 0x11c8, 80-byte entries):
+   `USER 0x10->0x10 MUX 0x0->0x0 DIV 0x0->0x0 QCH 0x2->0x6`. The manual/CG bits (20/21/28) don't exist
+   there; only QCH took the write, so CMU_HSI0 is powered and writable. **Attention reads 0 as found:
+   the S3908 is powered** (the rails are not the problem). Same SPI timeout.
+3. **Probe 3, USER mux to OSCCLK** (MUX_SEL bit 4 = 0, so CMU_TOP is no longer in the path):
+   `chip silent after reset`. No change.
+
+Android side: `/sys/kernel/debug/clk` names the chain (GATE_HSI0_USI2_USI, VDOUT_CLK_HSI0_USI2_USI,
+UMUX_CLKCMU_HSI0_*), but all enable counts are 0 when idle (the driver enables them per transfer).
+**Reading `clk_summary` reboots the phone** (it reads powered-down CMUs); don't.
+
+Next routes, not tried: (a) dump the live CMU_HSI0/USI2 registers in Android *during* a touch, e.g.
+from a kernel module (needs a module-signing route on GKI) or with a scope-free `clk_prepare_enable`
+on GATE_HSI0_USI2_USI followed by register reads through a debug path; (b) check whether the USI2
+IP is held in reset by a SYSREG_HSI0 or PMU bit (the USI_CON reset bit reads back, but a block-level
+reset would look the same as no clock); (c) the HSI0 power domain may need its PMU/ACPM handshake
+before the IP clock gates open. `tegutouch=1` stays in the fast image: the driver gives up quietly
+after its log lines and costs nothing.
