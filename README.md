@@ -164,3 +164,27 @@ PMU isolation is already lifted by ABL (no secure write needed). Code: `shim/ufs
   off, kprintf spam off. ADT with D22AP /product.
 - 2026-11-14: boot_a/boot_b flashed with the 8-core build (sha256 faa92cf6...; same as the clean boot but cpus=8).
   Fallback if it hangs: out-clean (cpus=1, sha256 cfb22ae6...).
+
+## 2026-12-06: full screen, 60 fps cap lifted, no log overlay, touch driver (branch `fullscreen-touch`)
+Reported on the 8-core clean-boot build: slow, logs covering the screen, no touch, weak graphics,
+wrong screen size, low fps. Causes found in the code and the fixes:
+- **Low fps:** AppleCLCD copied frames to the panel on a timer whose default (`tegufb_hz`) was **10 Hz**.
+  0101 makes it 60 Hz.
+- **Screen size:** iOS draws the iPhone X canvas (1125x2436), which was copied 1:1 into the middle of the
+  1280x2856 panel (77 px bars at the sides, 210 px top and bottom). 0101 scales it to 1280x2772, leaving
+  42 px bars top and bottom (`tegufb_scale=0` restores the old copy).
+- **Logs on screen:** `tegufb_quiet` only muted `printf` (`_cnputs`). `kprintf` goes `PE_kputc` -> the
+  `tegu-fbcon` serial device and was still drawn over iOS, since `debug=0xc` has DB_KPRT (0x8). 0101
+  mutes fbcon too, and CI now uses `debug=0x4`.
+- **Slow:** besides the above, CI drops the per-boot diagnostics (`teguiolog=- teguscan=- tegusample=-`).
+- **No touch:** the only touch driver was the Xiaomi phone's Qualcomm one. 0102 adds the Synaptics S3908TG
+  on USI20 SPI (0x111d0000), reset gpp1-1, attention gpn0-0, ADT `/tegu-touch`. **Untested on hardware.**
+  Its known risk: the touch rails (S2MPG14 LDO25M/LDO4M) sit behind ACPM, which we can't drive yet, so
+  touch only works if ABL leaves them on. The log (`TEGU TOUCH:` lines) says which step failed.
+  Boot-args for quick fixes without rebuilding the kernel: `tegutouchflip=` (1 mirror x, 2 mirror y,
+  4 swap), `tegutouchblind=1`, `tegutouchcfg=0`, `tegutouch=0`.
+- **GPU:** there is no GPU driver; CoreAnimation renders on the CPU. Not changed here (see the
+  Pixel 7 Pro port's Mali-G710 + panfrost work for the route).
+
+CI now builds `caiman-fast.img` (cpus=8, touch) and `caiman-safe.img` (cpus=1, touch off). The
+`/product` node needs `research/d22ap.adt`; CI reads it from the repo secret `D22AP_ADT_B64`.
