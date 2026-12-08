@@ -202,6 +202,25 @@ are 0x20000 (no vLPIs), so a secondary core only saw cores 0/2/4/6 and ran off t
 walks the list. Patch 0103 takes the stride from GICR_TYPER.VLPIS (as Linux); CI fast is cpus=8 again.
 Verified on the phone 2026-12-07: cpus=8 boots past the old panic point (no panic).
 
+### BLOCKER (2026-12-07): backboardd stops early, no Apple logo (3 boots, then route switched)
+The Linux-built root boots on 8 cores past the GIC fix, launchd starts the usual daemons, then nothing
+changes: no Apple logo, SpringBoard is never exec'd, and `TEGU HID ... (0 clients)` shows nobody
+listens to the keys. Boots, all RAM-only:
+1. **Logs until the logo** (`tegufb_noconsole=1`): the log never stops, so backboardd never presented.
+2. **Exit trace** (0104): no `exit` lines at all. Nothing crashes or restarts.
+3. **Touch off, 1:1 copy** (`tegutouch=0 tegufb_scale=0`, 4x text): same stop. Not touch, not scaling.
+4. **IOKit trace** (`teguiolog=backboardd`): **no IOK lines**. In November backboardd's IOKit lookups came
+   first; now it stops before any of them.
+
+Ruled out offline: HID/UFS diffs (coordinates only), root file owners (/var/mobile 501, 9,275 files of
+501), tweak scripts (unchanged since November except the HEIC converter). The November macOS-built root
+is not on this PC. Remaining difference: the root's files were written by Linux hfsplus.
+
+**Route now:** 0105 makes `tegusample=backboardd` print, 90 s after start, what each backboardd thread
+waits on (pid, name, launchd service) with library+offset frames, readable off the screen. Longer term,
+the Pixel 8a port boots Apple's untouched APFS volume with its own XNU APFS driver
+(oosexgang/hakios-xnu-kernel `fs/apfs`), which would remove the HFS+ rebuild altogether.
+
 ### BLOCKER (2026-12-07): touch SPI has no clock. 3 attempts, parked
 RAM-only probes (`fastboot boot`, read-only cmdline, `tegutouchdelay=3`) on the phone:
 1. **Probe 1, driver as written:** `SPI timeout, 0 of 4 bytes (status 0xc0)`. The TX FIFO holds 3 and never
