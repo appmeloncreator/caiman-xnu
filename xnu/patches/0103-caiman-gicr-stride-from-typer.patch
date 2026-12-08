@@ -1,0 +1,36 @@
+caiman: GIC redistributor stride from GICR_TYPER (fixes cpus=8)
+
+find_gicr_pe_base() stepped through the redistributors in fixed 0x40000
+frames (TEGU.h GICR_PE_SIZE). zumapro's are 0x20000 (no vLPIs), so a
+secondary CPU only ever looked at cores 0/2/4/6 and walked off the end:
+cpu 1 took a Kernel data abort in pe_init_fiq at GICR + 0x1c0000.
+Take the frame size from each frame's GICR_TYPER.VLPIS, as Linux does.
+
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index ee13766..0006a78 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -56,9 +56,23 @@ find_gicr_pe_base()
+ 	// We only care about aff1 and aff0
+ 	uint32_t phys_id = __builtin_arm_rsr64("MPIDR_EL1") & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
+ 
++#if defined(TEGU)
++	/*
++	 * Frame size from the hardware, as Linux does: 2 x 64K (RD + SGI) without
++	 * vLPIs, 4 x 64K with (GICR_TYPER.VLPIS, bit 1). A fixed 0x40000 on
++	 * zumapro's 0x20000 frames visited only the even cores and ran off the
++	 * end: cpu 1 took a data abort at GICR + 0x1c0000 (cpus=8, 2026-12-07).
++	 */
++	vm_offset_t stride;
++	for (vm_offset_t offset = 0; offset < gicr_size; offset += stride) {
++		vm_offset_t gicr_pe_base = gicr_base + offset;
++		uint64_t gicr_typer = gicr_read64(GICR_TYPER);
++		stride = (gicr_typer & 0x2) ? 0x40000 : 0x20000;
++#else
+ 	for (vm_offset_t offset = 0; offset < gicr_size; offset += GICR_PE_SIZE) {
+ 		vm_offset_t gicr_pe_base = gicr_base + offset;
+ 		uint64_t gicr_typer = gicr_read64(GICR_TYPER);
++#endif
+ 		uint32_t aff_value = (uint32_t) (gicr_typer >> GICR_TYPER_AFFINITY_VALUE_SHIFT) & (MPIDR_AFF1_MASK | MPIDR_AFF0_MASK);
+ 
+ 		if (phys_id == aff_value) {
