@@ -93,10 +93,12 @@ jobs:
       - name: Shim + payloads -> caiman boot images (fast, safe)
         env:
           # Full iOS boot from the HFS+ root in userdata. ufsrw/rootrw: writable root.
+          # tegufb_noconsole=1 (no tegufb_quiet): boot log on screen until iOS draws its first
+          # frame (the Apple logo), then hidden.
           # debug=0x4: no DB_KPRT (0x8), so kprintf is neither drawn nor paid for.
           # teguiolog/teguscan/tegusample=-: the IOKit trace, crash heap scan and
           # sampler are diagnostics that cost CPU on every boot.
-          COMMON: debug=0x4 serial=3 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 tegusample=- teguiolog=- teguscan=- tegufb_noconsole=1 tegufb_quiet=1 tegufb_status=0 tegufb_hz=60
+          COMMON: debug=0x4 serial=3 keepsyms=1 -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 tegusample=- teguiolog=- teguscan=- tegufb_noconsole=1 tegufb_status=0 tegufb_hz=60
         run: |
           K=$(ls k/kernel.development.* k/kernel.release.* 2>/dev/null | head -1)
           echo "kernel: $K"; test -n "$K"
