@@ -1,0 +1,284 @@
+caiman: sampler says what a stuck thread waits on, in readable words
+
+tegu_sample_task (tegusample=NAME): per thread the wait kind (block hint),
+for a wait with a turnstile the pid, name and launchd service it waits on
+(kdp_turnstile_fill_tsinfo, as spindump's "blocked by"), and pc/lr/frames
+as IMAGE+offset from the shared cache's image table read from the task
+(or main+offset). Parked workqueue threads are only counted. The raw hex
+backtraces could not be read off the phone's screen by a camera.
+
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+index 034de85..f2035a7 100644
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -994,50 +994,256 @@ tegu_crash_strings(const char *name)
+  * TEGU process sampler (bsd/dev/tegu_sample.c): user pc/lr/sp and a frame
+  * pointer backtrace of every thread of a task, from the saved user state.
+  */
++/*
++ * caiman (0105): where is a daemon stuck, in words a camera can read. Per
++ * thread: whether it waits and on what (block hint), for a wait with a
++ * turnstile the process (pid, name) and launchd service it waits on (as
++ * spindump's "blocked by"), and its user pc/lr/frames as IMAGE+offset from
++ * the shared cache's own image table (read from the task's memory) or
++ * main+offset. Parked workqueue threads are only counted.
++ */
++#include <kern/block_hint.h>
++#include <kern/turnstile.h>
++#include <kern/kcdata.h>
++#include <kern/kalloc.h>
++
++extern void proc_name(int pid, char *buf, int size);
++
++#define SMP_MAXT        24
++#define SMP_FR          5
++
++struct smp_rec {
++	uint64_t pc, lr, fr[SMP_FR];
++	int      nfr, wait, hint;
++	uint64_t tsflags, tsctx;
++	char     svc[48];
++};
++
++static const char *
++smp_hint(int h)
++{
++	switch (h) {
++	case kThreadWaitKernelMutex: return "kmutex";
++	case kThreadWaitPortReceive: return "port-rcv";
++	case kThreadWaitPortSetReceive: return "pset-rcv";
++	case kThreadWaitPortSend: return "port-send";
++	case kThreadWaitPortSendInTransit: return "send-transit";
++	case kThreadWaitSemaphore: return "sema";
++	case kThreadWaitKernelRWLockRead: case kThreadWaitKernelRWLockWrite:
++	case kThreadWaitKernelRWLockUpgrade: return "krwlock";
++	case kThreadWaitUserLock: return "ulock";
++	case kThreadWaitPThreadMutex: return "pmutex";
++	case kThreadWaitPThreadRWLockRead: case kThreadWaitPThreadRWLockWrite: return "prwlock";
++	case kThreadWaitPThreadCondVar: return "condvar";
++	case kThreadWaitWorkloopSyncWait: return "workloop";
++	case kThreadWaitOnProcess: return "proc";
++	case kThreadWaitSleepWithInheritor: return "sleep-inh";
++	case kThreadWaitEventlink: return "eventlink";
++	case kThreadWaitCompressor: return "compressor";
++	default: return "other";
++	}
++}
++
++/* The shared cache's image table, read once per sample from the task. */
++struct smp_cache {
++	uint64_t  base;         /* slid cache start = where file offset 0 is */
++	uint64_t  slide;
++	uint32_t  n;
++	uint64_t *addr;         /* unslid image addresses */
++	uint32_t *path;         /* path offsets in the main cache file */
++};
++
++static void
++smp_cache_load(vm_map_t map, uint64_t base, uint64_t slide, struct smp_cache *c)
++{
++	uint8_t h[0x200];
++	uint32_t off, cnt;
++
++	c->n = 0;
++	c->base = base;
++	c->slide = slide;
++	if (base == 0 || vm_map_read_user(map, base, h, sizeof(h)) != KERN_SUCCESS ||
++	    memcmp(h, "dyld_v1", 7) != 0) {
++		return;
++	}
++	memcpy(&off, h + 0x1c0, 4);
++	memcpy(&cnt, h + 0x1c4, 4);
++	if (off == 0) {                         /* pre-iOS 15 layout */
++		memcpy(&off, h + 0x18, 4);
++		memcpy(&cnt, h + 0x1c, 4);
++	}
++	if (cnt == 0 || cnt > 8192) {
++		return;
++	}
++	uint8_t *t = kalloc_data(32 * (vm_size_t)cnt, Z_WAITOK);
++	c->addr = kalloc_data(8 * (vm_size_t)cnt, Z_WAITOK);
++	c->path = kalloc_data(4 * (vm_size_t)cnt, Z_WAITOK);
++	if (t != NULL && c->addr != NULL && c->path != NULL &&
++	    vm_map_read_user(map, base + off, t, 32 * (vm_size_t)cnt) == KERN_SUCCESS) {
++		for (uint32_t i = 0; i < cnt; i++) {
++			memcpy(&c->addr[i], t + 32 * i, 8);
++			memcpy(&c->path[i], t + 32 * i + 24, 4);
++		}
++		c->n = cnt;
++	}
++	if (t != NULL) {
++		kfree_data(t, 32 * (vm_size_t)cnt);
++	}
++}
++
++static void
++smp_cache_free(struct smp_cache *c, uint32_t cnt_alloc)
++{
++	if (c->addr != NULL) {
++		kfree_data(c->addr, 8 * (vm_size_t)cnt_alloc);
++	}
++	if (c->path != NULL) {
++		kfree_data(c->path, 4 * (vm_size_t)cnt_alloc);
++	}
++}
++
++/* " IMAGE+0xOFF" (or " main+0x", or the raw address) appended to out. */
++static int
++smp_sym(vm_map_t map, struct smp_cache *c, uint64_t mh, uint64_t a, char *out, int room)
++{
++	if (a == 0) {
++		return 0;
++	}
++	uint64_t best = 0;
++	int bi = -1;
++	for (uint32_t i = 0; i < c->n; i++) {
++		uint64_t s = c->addr[i] + c->slide;
++		if (s <= a && s >= best) {
++			best = s;
++			bi = (int)i;
++		}
++	}
++	if (bi >= 0 && a - best < 0x4000000) {
++		char p[112] = { 0 };
++		if (vm_map_read_user(map, c->base + c->path[bi], p, sizeof(p) - 1) == KERN_SUCCESS) {
++			const char *leaf = strrchr(p, '/');
++			leaf = leaf ? leaf + 1 : p;
++			char shortname[40];
++			strlcpy(shortname, leaf, sizeof(shortname));
++			char *dot = strchr(shortname, '.');     /* libsystem_kernel.dylib -> libsystem_kernel */
++			if (dot != NULL) {
++				*dot = 0;
++			}
++			return snprintf(out, room, " %s+0x%llx", shortname, a - best);
++		}
++	}
++	if (mh != 0 && a >= mh && a - mh < 0x4000000) {
++		return snprintf(out, room, " main+0x%llx", a - mh);
++	}
++	return snprintf(out, room, " 0x%llx", a);
++}
++
+ void tegu_sample_task(const char *name, int pid, task_t task);
+ 
+ void
+ tegu_sample_task(const char *name, int pid, task_t task)
+ {
+ 	vm_map_t map = get_task_map(task);
+-	uint64_t slide = 0;
+-	int tn = 0;
+-	thread_t thread;
++	uint64_t slide = 0, base = 0, mh = task->mach_header_vm_address;
+ 	vm_shared_region_t sr = vm_shared_region_get(task);
++	struct smp_rec *r;
++	int nt = 0, parked = 0, total = 0;
++	thread_t thread;
+ 
+ 	if (sr != NULL) {
+ 		slide = sr->sr_slide;
++		if (sr->sr_first_mapping != (mach_vm_offset_t)-1) {
++			base = sr->sr_base_address + sr->sr_first_mapping;
++		}
+ 		vm_shared_region_deallocate(sr);
+ 	}
+-	printf("SMP %s[%d] slide 0x%llx mh 0x%llx\n", name, pid, slide, task->mach_header_vm_address);
++	r = kalloc_data(sizeof(*r) * SMP_MAXT, Z_WAITOK | Z_ZERO);
++	if (r == NULL) {
++		return;
++	}
+ 
++	/* Pass 1, task locked: registers, frames and wait state only. */
+ 	task_lock(task);
+ 	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		total++;
++		if ((thread->state & TH_WAIT) && thread->block_hint == kThreadWaitParkedWorkQueue) {
++			parked++;
++			continue;
++		}
++		if (nt >= SMP_MAXT) {
++			continue;
++		}
++		struct smp_rec *t = &r[nt];
+ 		arm_saved_state_t *ss = find_user_regs(thread);
+-		char line[400];
+-		int n;
+-		uint64_t fp;
+-
+ 		if (ss == NULL || !is_saved_state64(ss)) {
+ 			continue;
+ 		}
+-		fp = get_saved_state_fp(ss);
+-		n = snprintf(line, sizeof(line), "SMP %s t%d pc 0x%llx lr 0x%llx sp 0x%llx bt", name, tn++,
+-		    get_saved_state_pc(ss), get_saved_state_lr(ss), get_saved_state_sp(ss));
+-		for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
++		t->pc = get_saved_state_pc(ss);
++		t->lr = get_saved_state_lr(ss);
++		uint64_t fp = get_saved_state_fp(ss);
++		for (int i = 0; i < SMP_FR && fp != 0 && (fp & 7) == 0; i++) {
+ 			uint64_t frame[2];
+ 			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+ 				break;
+ 			}
+-			n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
++			t->fr[t->nfr++] = frame[1];
+ 			if (frame[0] <= fp) {
+ 				break;
+ 			}
+ 			fp = frame[0];
+ 		}
+-		printf("%s\n", line);
++		t->wait = (thread->state & TH_WAIT) != 0;
++		t->hint = thread->block_hint;
++		if (t->wait) {
++			struct turnstile *ts = thread_get_waiting_turnstile(thread);
++			if (ts != TURNSTILE_NULL) {
++				thread_turnstileinfo_v2_t tsi = { 0 };
++				struct ipc_service_port_label *ispl = NULL;
++				kdp_turnstile_fill_tsinfo(ts, &tsi, &ispl);
++				t->tsflags = tsi.turnstile_flags;
++				t->tsctx = tsi.turnstile_context;
++				if (ispl != NULL) {
++					struct portlabel_info spl = { 0 };
++					const char *svc = NULL;
++					kdp_ipc_fill_splabel(ispl, &spl, &svc);
++					if (svc != NULL) {
++						strlcpy(t->svc, svc, sizeof(t->svc));
++					}
++				}
++			}
++		}
++		nt++;
+ 	}
+ 	task_unlock(task);
++
++	/* Pass 2, unlocked: names and images. */
++	struct smp_cache c = { 0 };
++	smp_cache_load(map, base, slide, &c);
++	uint32_t cnt_alloc = c.n;
++	printf("SMP %s[%d] %d threads, %d parked, cache %u images\n", name, pid, total, parked, c.n);
++	for (int i = 0; i < nt; i++) {
++		struct smp_rec *t = &r[i];
++		char line[320];
++		int n = snprintf(line, sizeof(line), "SMP t%d %s", i, t->wait ? smp_hint(t->hint) : "RUN");
++		if (t->tsflags & STACKSHOT_TURNSTILE_STATUS_BLOCKED_ON_TASK) {
++			char who[32] = "?";
++			proc_name((int)t->tsctx, who, sizeof(who));
++			n += snprintf(line + n, sizeof(line) - n, " -> pid %llu %s", t->tsctx, who);
++		} else if (t->tsflags & STACKSHOT_TURNSTILE_STATUS_THREAD) {
++			n += snprintf(line + n, sizeof(line) - n, " -> tid %llu", t->tsctx);
++		}
++		if (t->svc[0]) {
++			n += snprintf(line + n, sizeof(line) - n, " [%s]", t->svc);
++		}
++		n += smp_sym(map, &c, mh, t->pc, line + n, (int)sizeof(line) - n);
++		n += smp_sym(map, &c, mh, t->lr, line + n, (int)sizeof(line) - n);
++		for (int k = 0; k < t->nfr && n < (int)sizeof(line) - 48; k++) {
++			n += smp_sym(map, &c, mh, t->fr[k], line + n, (int)sizeof(line) - n);
++		}
++		printf("%s\n", line);
++	}
++	smp_cache_free(&c, cnt_alloc);
++	kfree_data(r, sizeof(*r) * SMP_MAXT);
+ }
+ 
+ #endif /* ARM64_BOARD_CONFIG_TEGU */
