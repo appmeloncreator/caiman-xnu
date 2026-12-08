@@ -200,6 +200,7 @@ fast image is now cpus=1. Multi-core needs its own investigation.
 `find_gicr_pe_base`, at GICR + 0x1c0000. TEGU.h steps redistributors by 0x40000, but zumapro's frames
 are 0x20000 (no vLPIs), so a secondary core only saw cores 0/2/4/6 and ran off the end. cpus=1 never
 walks the list. Patch 0103 takes the stride from GICR_TYPER.VLPIS (as Linux); CI fast is cpus=8 again.
+Verified on the phone 2026-12-07: cpus=8 boots past the old panic point (no panic).
 
 ### BLOCKER (2026-12-07): touch SPI has no clock. 3 attempts, parked
 RAM-only probes (`fastboot boot`, read-only cmdline, `tegutouchdelay=3`) on the phone:
