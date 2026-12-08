@@ -8,10 +8,10 @@ as IMAGE+offset from the shared cache's image table read from the task
 backtraces could not be read off the phone's screen by a camera.
 
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 034de85..f2035a7 100644
+index 034de85..4098523 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -994,50 +994,256 @@ tegu_crash_strings(const char *name)
+@@ -994,50 +994,262 @@ tegu_crash_strings(const char *name)
   * TEGU process sampler (bsd/dev/tegu_sample.c): user pc/lr/sp and a frame
   * pointer backtrace of every thread of a task, from the saved user state.
   */
@@ -34,7 +34,7 @@ index 034de85..f2035a7 100644
 +#define SMP_FR          5
 +
 +struct smp_rec {
-+	uint64_t pc, lr, fr[SMP_FR];
++	uint64_t pc, lr, fp, fr[SMP_FR];
 +	int      nfr, wait, hint;
 +	uint64_t tsflags, tsctx;
 +	char     svc[48];
@@ -213,20 +213,8 @@ index 034de85..f2035a7 100644
 -		for (int i = 0; i < 16 && fp != 0 && (fp & 7) == 0 && n < (int)sizeof(line) - 20; i++) {
 +		t->pc = get_saved_state_pc(ss);
 +		t->lr = get_saved_state_lr(ss);
-+		uint64_t fp = get_saved_state_fp(ss);
-+		for (int i = 0; i < SMP_FR && fp != 0 && (fp & 7) == 0; i++) {
- 			uint64_t frame[2];
- 			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
- 				break;
- 			}
--			n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
-+			t->fr[t->nfr++] = frame[1];
- 			if (frame[0] <= fp) {
- 				break;
- 			}
- 			fp = frame[0];
- 		}
--		printf("%s\n", line);
++		/* frames are read after task_unlock: a user read can fault and sleep */
++		t->fp = get_saved_state_fp(ss);
 +		t->wait = (thread->state & TH_WAIT) != 0;
 +		t->hint = thread->block_hint;
 +		if (t->wait) {
@@ -248,14 +236,31 @@ index 034de85..f2035a7 100644
 +			}
 +		}
 +		nt++;
- 	}
- 	task_unlock(task);
++	}
++	task_unlock(task);
 +
-+	/* Pass 2, unlocked: names and images. */
++	/* Pass 2, unlocked: frames, names and images. */
++	printf("SMP %s[%d] %d threads, %d parked\n", name, pid, total, parked);
++	for (int i = 0; i < nt; i++) {
++		struct smp_rec *t = &r[i];
++		uint64_t fp = t->fp;
++		for (int k = 0; k < SMP_FR && fp != 0 && (fp & 7) == 0; k++) {
+ 			uint64_t frame[2];
+ 			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+ 				break;
+ 			}
+-			n += snprintf(line + n, sizeof(line) - n, " 0x%llx", frame[1]);
++			t->fr[t->nfr++] = frame[1];
+ 			if (frame[0] <= fp) {
+ 				break;
+ 			}
+ 			fp = frame[0];
+ 		}
++	}
 +	struct smp_cache c = { 0 };
 +	smp_cache_load(map, base, slide, &c);
 +	uint32_t cnt_alloc = c.n;
-+	printf("SMP %s[%d] %d threads, %d parked, cache %u images\n", name, pid, total, parked, c.n);
++	printf("SMP %s cache %u images\n", name, c.n);
 +	for (int i = 0; i < nt; i++) {
 +		struct smp_rec *t = &r[i];
 +		char line[320];
@@ -275,8 +280,9 @@ index 034de85..f2035a7 100644
 +		for (int k = 0; k < t->nfr && n < (int)sizeof(line) - 48; k++) {
 +			n += smp_sym(map, &c, mh, t->fr[k], line + n, (int)sizeof(line) - n);
 +		}
-+		printf("%s\n", line);
-+	}
+ 		printf("%s\n", line);
+ 	}
+-	task_unlock(task);
 +	smp_cache_free(&c, cnt_alloc);
 +	kfree_data(r, sizeof(*r) * SMP_MAXT);
  }
