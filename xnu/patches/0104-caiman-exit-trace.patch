@@ -1,0 +1,58 @@
+caiman: screen log shows why a process died; CPU-wakes reports thinned
+
+kern_exit: "exit NAME[pid] sig S code C reason NS/CODE" for every process
+that ends on a signal or an error exit, the partner of kern_exec's
+"exec NAME". The 8-core boot (2026-12-07) went past backboardd and then
+started logd/notifyd/amfid again: something restarts, the screen did not
+say what.
+task.c: send_resource_violation(CPU wakes) failed dozens of times and
+filled the screen; show the first and every 32nd, with a count.
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 6db185b..ae662bf 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1484,6 +1484,21 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
+ 	}
+ #endif
++#if defined(ARM64_BOARD_CONFIG_TEGU)
++	/*
++	 * caiman: the partner of kern_exec's "exec NAME": one line for each
++	 * process that dies on a signal or an error exit, so a daemon that
++	 * launchd keeps restarting shows why on the screen log. rv is the wait
++	 * status (signal in the low 7 bits, exit code in bits 8-15); the reason
++	 * is Apple's (namespace/code; 0/0 when none).
++	 */
++	if (rv != 0) {
++		printf("exit %s[%d] sig %d code %d reason %u/0x%llx\n", p->p_comm, proc_getpid(p),
++		    rv & 0x7f, (rv >> 8) & 0xff,
++		    exit_reason != OS_REASON_NULL ? exit_reason->osr_namespace : 0u,
++		    exit_reason != OS_REASON_NULL ? (unsigned long long)exit_reason->osr_code : 0ull);
++	}
++#endif
+ 
+ 	/*
+ 	 * If a thread in this task has already
+diff --git a/osfmk/kern/task.c b/osfmk/kern/task.c
+index 67c5f79..5af8bd0 100644
+--- a/osfmk/kern/task.c
++++ b/osfmk/kern/task.c
+@@ -7503,7 +7503,17 @@ SENDING_NOTIFICATION__THIS_PROCESS_IS_CAUSING_TOO_MANY_WAKEUPS(void)
+ 	kr = send_resource_violation(send_cpu_wakes_violation, task, &lei,
+ 	    fatal ? kRNFatalLimitFlag : 0);
+ 	if (kr) {
++#if defined(ARM64_BOARD_CONFIG_TEGU)
++		/* caiman: dozens of these filled the screen log (no receiver yet);
++		 * show the first and then every 32nd. */
++		static uint32_t wakes_reports;
++		uint32_t n = os_atomic_inc_orig(&wakes_reports, relaxed);
++		if (n == 0 || (n % 32) == 0) {
++			printf("send_resource_violation(CPU wakes, ...): error %#x (%u so far)\n", kr, n + 1);
++		}
++#else
+ 		printf("send_resource_violation(CPU wakes, ...): error %#x\n", kr);
++#endif
+ 	}
+ 
+ #ifdef EXC_RESOURCE_MONITORS
