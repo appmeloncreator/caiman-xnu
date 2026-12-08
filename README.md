@@ -225,3 +225,9 @@ IP is held in reset by a SYSREG_HSI0 or PMU bit (the USI_CON reset bit reads bac
 reset would look the same as no clock); (c) the HSI0 power domain may need its PMU/ACPM handshake
 before the IP clock gates open. `tegutouch=1` stays in the fast image: the driver gives up quietly
 after its log lines and costs nothing.
+
+**Probe 4 (2026-12-07), from the Pixel 8a port** ([Martinvlba/hakios-devices-akita](https://github.com/Martinvlba/hakios-devices-akita),
+`drivers/input/hakios.akita_touch.c`, zuma; its touch works): the manual-gate bits are in CMU_HSI0's GATE bank, not in
+MUX/DIV, and the stock cmupmucal tables list no gate registers for any block. akita holds RSTNSYNC/IPCLK/PCLK/USI2 gates
+(0x110020bc, 0x110020fc, 0x11002100, 0x11002120) at MANUAL|CG_VAL and sets MUX_USI2 = 1 (crystal), DIV = 0. Our MUX/DIV
+addresses are identical to zuma's, so patch 0102 now does the same and logs the gates' values before and after.
