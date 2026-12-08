@@ -8,10 +8,10 @@ as IMAGE+offset from the shared cache's image table read from the task
 backtraces could not be read off the phone's screen by a camera.
 
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
-index 034de85..4098523 100644
+index 034de85..c941bbe 100644
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -994,50 +994,262 @@ tegu_crash_strings(const char *name)
+@@ -994,50 +994,249 @@ tegu_crash_strings(const char *name)
   * TEGU process sampler (bsd/dev/tegu_sample.c): user pc/lr/sp and a frame
   * pointer backtrace of every thread of a task, from the saved user state.
   */
@@ -217,24 +217,11 @@ index 034de85..4098523 100644
 +		t->fp = get_saved_state_fp(ss);
 +		t->wait = (thread->state & TH_WAIT) != 0;
 +		t->hint = thread->block_hint;
-+		if (t->wait) {
-+			struct turnstile *ts = thread_get_waiting_turnstile(thread);
-+			if (ts != TURNSTILE_NULL) {
-+				thread_turnstileinfo_v2_t tsi = { 0 };
-+				struct ipc_service_port_label *ispl = NULL;
-+				kdp_turnstile_fill_tsinfo(ts, &tsi, &ispl);
-+				t->tsflags = tsi.turnstile_flags;
-+				t->tsctx = tsi.turnstile_context;
-+				if (ispl != NULL) {
-+					struct portlabel_info spl = { 0 };
-+					const char *svc = NULL;
-+					kdp_ipc_fill_splabel(ispl, &spl, &svc);
-+					if (svc != NULL) {
-+						strlcpy(t->svc, svc, sizeof(t->svc));
-+					}
-+				}
-+			}
-+		}
++		/*
++		 * No "blocked by" lookup: kdp_turnstile_fill_tsinfo and the port
++		 * label helpers are kernel-debugger only (they panic outside it,
++		 * turnstile.c:214). The wait kind and the frames are enough.
++		 */
 +		nt++;
 +	}
 +	task_unlock(task);
