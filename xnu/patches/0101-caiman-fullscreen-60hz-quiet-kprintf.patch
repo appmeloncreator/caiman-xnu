@@ -8,6 +8,7 @@ caiman: full-screen 60 Hz display, no kprintf over the GUI, touch in canvas unit
 3. pe_serial fbcon: kprintf (debug=0x8) bypassed _cnputs and kept drawing
    log text over iOS even with tegufb_quiet=1. It honours the mute now;
    a panic still draws, cleared and at 4x size (tegufb_panicscale=), without wrapping.
+   tegufb_conscale=N sets the boot log's text size (default 2x).
 4. tegu_fb_panel_to_logical(): panel pixel -> canvas pixel, for touch.
    TeguHIDTouch takes canvas coordinates (the Redmi 1080x2406 offsets are gone).
 
@@ -304,7 +305,7 @@ index 70791c2..15a03a3 100644
  
  	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
 diff --git a/pexpert/arm/pe_serial.c b/pexpert/arm/pe_serial.c
-index 183ab2a..7cbe025 100644
+index 183ab2a..c57de68 100644
 --- a/pexpert/arm/pe_serial.c
 +++ b/pexpert/arm/pe_serial.c
 @@ -713,13 +713,21 @@ register_serial_functions(struct pe_serial_functions *fns)
@@ -341,7 +342,22 @@ index 183ab2a..7cbe025 100644
  	fbcon_col = 0;
  	fbcon_row = (fbcon_row + 1) % fbcon_rows;
  	fbcon_clear_row(fbcon_row);
-@@ -758,9 +770,41 @@ fbcon_transmit_ready(void)
+@@ -744,6 +756,14 @@ fbcon_newline(void)
+ static void
+ fbcon_init(void)
+ {
++	if (!fbcon_panic_mode) {
++		/* boot-arg tegufb_conscale=N (1-8): the boot log's text size, for a
++		 * camera that cannot read the default 2x (16x32 px characters). */
++		uint32_t cs = 0;
++		if (PE_parse_boot_argn("tegufb_conscale", &cs, sizeof(cs)) && cs >= 1 && cs <= 8) {
++			fbcon_scale = cs;
++		}
++	}
+ 	fbcon_cols = fbcon_width / (8 * FBCON_SCALE);
+ 	fbcon_rows = fbcon_height / (16 * FBCON_SCALE);
+ 	fbcon_col = fbcon_row = 0;
+@@ -758,9 +778,41 @@ fbcon_transmit_ready(void)
  	return 1;
  }
  
@@ -383,7 +399,7 @@ index 183ab2a..7cbe025 100644
  	if (c == '\r') {
  		fbcon_col = 0;
  		return;
-@@ -771,6 +815,9 @@ fbcon_transmit_data(uint8_t c)
+@@ -771,6 +823,9 @@ fbcon_transmit_data(uint8_t c)
  	}
  	if (fbcon_col >= fbcon_cols) {
  		fbcon_newline();
