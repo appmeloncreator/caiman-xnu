@@ -221,6 +221,25 @@ waits on (pid, name, launchd service) with library+offset frames, readable off t
 the Pixel 8a port boots Apple's untouched APFS volume with its own XNU APFS driver
 (oosexgang/hakios-xnu-kernel `fs/apfs`), which would remove the HFS+ rebuild altogether.
 
+**2026-12-08: not stopped, very slow (sampler boots, Pixel 9 Pro caiman, cpus=8, RAM-only).**
+The first two sampler boots ended in the sampler's own panic (`turnstile_is_send_turnstile() called
+outside of kernel debugger context`, turnstile.c:214, from `kdp_turnstile_fill_tsinfo`); 0105 no longer
+uses it and also reads user stacks only after `task_unlock`. 0106 lists processes and says when a name
+is not running. The third boot ran 12+ minutes without a panic and showed:
+- at 45 s only `launchd` and `kernel_task` exist (`SMP backboardd: not running`);
+- launchd runs its boot tasks one at a time and slowly: `data-protection` at 05:06:22 execs `seputil`,
+  the next tasks (`dirs_cleaner`, `xpcroleaccountd`, `init_featureflags`) follow at 05:07:41..44
+  (about 80 s in seputil, presumably waiting for a SEP that is not there);
+- after them launchd execs the daemons, `backboardd` and `SpringBoard` among them (sample 4, about 4.5 min);
+- `SMP backboardd[56] 1 threads` in samples 4 and 5, still in dyld (`dyld+0x5bd34 ...`), wait `kmutex`,
+  different frames each time: moving, but slowly. No Apple logo seen.
+
+So the earlier "stop" was the boot being slow everywhere. Suspect: `tegu_ufs.c` serves one command at a
+time under one mutex, polled, through an uncached bounce buffer, while dozens of daemons start (the Pixel 8a
+port keeps up to 32 commands in flight and serves read-ahead from worker threads). 0107 prints per sampler
+pass the UFS command count and times, the wait for the driver's lock, and how long a 1 ms sleep takes, to
+tell storage from timers on 8 cores. Not booted yet.
+
 ### BLOCKER (2026-12-07): touch SPI has no clock. 3 attempts, parked
 RAM-only probes (`fastboot boot`, read-only cmdline, `tegutouchdelay=3`) on the phone:
 1. **Probe 1, driver as written:** `SPI timeout, 0 of 4 bytes (status 0xc0)`. The TX FIFO holds 3 and never
