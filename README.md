@@ -1,3 +1,8 @@
+# THIS PORT IS NOW ARCHIVED
+As of 12/21/26, this repo is now archived as this is no longer being worked on and is barebones. If you want a functioning build go to [iTensor](https://github.com/appmeloncreator/iTensor), a build with way more features running iOS 27.
+
+
+
 # caiman-port: iOS/XNU bring-up for the Pixel 9 Pro (caiman, Tensor G4 / zumapro)
 
 Based on [hakios-komodo](https://github.com/plusminusios/hakios-komodo) (Pixel 9 Pro XL, same SoC).
