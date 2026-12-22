@@ -1,5 +1,5 @@
 # THIS PORT IS NOW ARCHIVED
-As of 12/21/26, this repo is now archived as this is no longer being worked on and is barebones. If you want a functioning build go to [iTensor](https://github.com/appmeloncreator/iTensor), a build with way more features running iOS 27.
+As of 12/21/26, this repo is now archived as this is no longer being worked on and is barebones. If you want a functioning build, go to [iTensor](https://github.com/appmeloncreator/iTensor) iTensor is a port with way more features running iOS 27.
 
 
 
